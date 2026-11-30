@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -37,6 +38,7 @@ type Server struct {
 	updater         *updater.Updater
 	onUpdateRestart func(exePath, bakPath string)
 	logPath         string
+	tunnelBaseURL   string
 	logger          *log.Logger
 	mux             *http.ServeMux
 
@@ -51,18 +53,20 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 		logger = log.Default()
 	}
 	s := &Server{
-		apiKey:     apiKey,
-		store:      store,
-		controller: controller,
-		updater:    updater.New(),
-		logPath:    "orchestrator.log",
-		logger:     logger,
-		mux:        http.NewServeMux(),
+		apiKey:        apiKey,
+		store:         store,
+		controller:    controller,
+		updater:       updater.New(),
+		logPath:       "orchestrator.log",
+		tunnelBaseURL: "http://127.0.0.1:18000",
+		logger:        logger,
+		mux:           http.NewServeMux(),
 	}
 	s.mux.HandleFunc("/api/health", s.withAuth(s.handleHealth))
 	s.mux.HandleFunc("/api/trigger", s.withAuth(s.handleTrigger))
 	s.mux.HandleFunc("/api/shift", s.withAuth(s.handleShift))
 	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
+	s.mux.HandleFunc("/api/vm-stats", s.withAuth(s.handleVMStats))
 	s.mux.HandleFunc("/api/update", s.withAuth(s.handleUpdate))
 	s.mux.HandleFunc("/api/update/status", s.withAuth(s.handleUpdateStatus))
 	s.mux.HandleFunc("/api/models/switch", s.withAuth(s.handleModelSwitch))
@@ -98,6 +102,13 @@ func (s *Server) SetUpdater(u *updater.Updater) {
 // SetOnUpdateRestart sets the callback invoked after a new binary is installed.
 func (s *Server) SetOnUpdateRestart(fn func(exePath, bakPath string)) {
 	s.onUpdateRestart = fn
+}
+
+// SetTunnelBaseURL sets the local tunnel URL for /api/vm-stats.
+func (s *Server) SetTunnelBaseURL(url string) {
+	if url != "" {
+		s.tunnelBaseURL = strings.TrimRight(url, "/")
+	}
 }
 
 // Handler returns the http.Handler for the Control API.
@@ -420,6 +431,47 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			s.onUpdateRestart(exePath, bakPath)
 		}(res.ExePath, res.BackupPath)
 	}
+}
+
+func (s *Server) handleVMStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	st := s.store.Snapshot()
+	if st.SessionName == "" || st.Stage < state.StageLoadingVRAMTunnel {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "Tidak ada sesi Colab aktif yang online",
+		})
+		return
+	}
+
+	cli := &http.Client{Timeout: 4 * time.Second}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.tunnelBaseURL+"/vm-stats", nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "Gateway tidak dapat dijangkau melalui tunnel: " + err.Error(),
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "stats tersedia setelah provision berikutnya",
+		})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

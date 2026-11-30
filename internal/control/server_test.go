@@ -167,3 +167,51 @@ func TestControlAPI_UpdateSafetyGuard(t *testing.T) {
 		t.Fatalf("expected 409 during model switch, got %d", rec.Code)
 	}
 }
+
+func TestControlAPI_VMStats(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/vm-stats" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"gpu_util_percent":42.5,"gpu_temp_c":61,"vram_used_mb":6000,"vram_total_mb":15360,"cpu_percent":12.3,"ram_used_mb":2048,"ram_total_mb":12288,"disk_used_gb":25.1,"disk_total_gb":78.2,"uptime_seconds":3661}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer fakeGW.Close()
+
+	srv := NewServer("secret-key", store, &mockController{}, nil)
+	srv.SetTunnelBaseURL(fakeGW.URL)
+
+	// Unauthenticated -> 401
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/vm-stats", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// No active session -> 503
+	req := httptest.NewRequest(http.MethodGet, "/api/vm-stats", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when no session online, got %d", rec.Code)
+	}
+
+	// Active online session -> 200 with stats JSON
+	_ = store.Update(func(s *state.State) {
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+	})
+	req = httptest.NewRequest(http.MethodGet, "/api/vm-stats", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"gpu_util_percent":42.5`) {
+		t.Fatalf("expected 200 with vm-stats JSON, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

@@ -57,6 +57,7 @@ func (execRunner) Run(ctx context.Context, env []string, dir string, name string
 const (
 	defaultKeyringPython = "/home/zieru/colab-router/.venv/bin/python"
 	defaultSSHKeyPath    = "/home/zieru/.ssh/id_ed25519"
+	defaultModelContext  = 32768
 )
 
 // Client wraps google-colab-cli (`colab`) and SSH/SCP operations for a specific vault account.
@@ -64,6 +65,7 @@ type Client struct {
 	bin           string
 	keyringPython string
 	sshKeyPath    string
+	modelContext  int
 	runner        Runner
 	deployMu      sync.Mutex
 }
@@ -80,6 +82,7 @@ func NewClient(bin, keyringPython string) *Client {
 		bin:           bin,
 		keyringPython: keyringPython,
 		sshKeyPath:    defaultSSHKeyPath,
+		modelContext:  defaultModelContext,
 		runner:        execRunner{},
 	}
 }
@@ -88,6 +91,13 @@ func NewClient(bin, keyringPython string) *Client {
 func (c *Client) SetSSHKeyPath(path string) {
 	if path != "" {
 		c.sshKeyPath = path
+	}
+}
+
+// SetModelContext overrides the context length (num_ctx) passed to setup.sh and SwitchModel.
+func (c *Client) SetModelContext(ctxLen int) {
+	if ctxLen > 0 {
+		c.modelContext = ctxLen
 	}
 }
 
@@ -353,8 +363,13 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 		return fmt.Errorf("scp payload failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
 
+	ctxLen := c.modelContext
+	if ctxLen <= 0 {
+		ctxLen = defaultModelContext
+	}
+
 	// Execute setup.sh inside the Colab VM.
-	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && MODEL_NAME=%q bash /root/.colab-router/setup.sh", modelName)
+	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && MODEL_NAME=%q MODEL_CONTEXT=%d bash /root/.colab-router/setup.sh", modelName, ctxLen)
 	sshArgs := append([]string{}, sshOpts...)
 	sshArgs = append(sshArgs, "root@colab-runtime", execCmd)
 	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); err != nil {
@@ -380,6 +395,10 @@ func (c *Client) SwitchModel(
 	if sshKeyPath == "" {
 		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
 	}
+	ctxLen := c.modelContext
+	if ctxLen <= 0 {
+		ctxLen = defaultModelContext
+	}
 
 	proxyOpt := fmt.Sprintf("ProxyCommand=%s", c.ProxyCommand(sessionName))
 	sshArgs := []string{
@@ -400,9 +419,9 @@ func (c *Client) SwitchModel(
 	if mmprojURL != "" && mmprojFile != "" {
 		sb.WriteString(fmt.Sprintf("MMPROJ_PATH=%q; ", "/root/.colab-router/models/"+filepath.Base(mmprojFile)))
 		sb.WriteString(fmt.Sprintf("curl -fL -C - --retry 5 --retry-delay 3 -o \"$MMPROJ_PATH\" %q; ", mmprojURL))
-		sb.WriteString("printf 'FROM %s\\nFROM %s\\nPARAMETER num_ctx 32768\\n' \"$MODEL_PATH\" \"$MMPROJ_PATH\" > /root/.colab-router/Modelfile.switch; ")
+		sb.WriteString(fmt.Sprintf("printf 'FROM %%s\\nFROM %%s\\nPARAMETER num_ctx %d\\n' \"$MODEL_PATH\" \"$MMPROJ_PATH\" > /root/.colab-router/Modelfile.switch; ", ctxLen))
 	} else {
-		sb.WriteString("printf 'FROM %s\\nPARAMETER num_ctx 32768\\n' \"$MODEL_PATH\" > /root/.colab-router/Modelfile.switch; ")
+		sb.WriteString(fmt.Sprintf("printf 'FROM %%s\\nPARAMETER num_ctx %d\\n' \"$MODEL_PATH\" > /root/.colab-router/Modelfile.switch; ", ctxLen))
 	}
 	if oldModel != "" {
 		sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"keep_alive\":0}' >/dev/null || true; ", oldModel))

@@ -365,6 +365,29 @@
       </div>
     </section>
 
+    <!-- Realtime VM Stats (auth-gated) -->
+    <section class="panel" id="vmStatsPanel" style="display:none;">
+      <div class="panel-head">
+        <h2 class="panel-title">VM Stats (Realtime)</h2>
+        <span class="badge info" id="vmUptimeBadge">Uptime: -</span>
+      </div>
+      <div id="vmStatsNotice" style="display:none;font-size:0.85rem;color:var(--amber);margin-bottom:8px;"></div>
+      <div class="grid" style="margin-bottom:0;">
+        <div>
+          <div class="kv"><span class="k">GPU Utilization</span><span class="v" id="vmGpuUtil">-</span></div>
+          <div class="kv"><span class="k">GPU Temp / Power</span><span class="v" id="vmGpuTempPower">-</span></div>
+          <div class="kv"><span class="k">VRAM</span><span class="v" id="vmVramText">-</span></div>
+          <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" id="vmVramBar"></div></div>
+        </div>
+        <div>
+          <div class="kv"><span class="k">CPU Utilization</span><span class="v" id="vmCpuUtil">-</span></div>
+          <div class="kv"><span class="k">Disk (/)</span><span class="v" id="vmDiskText">-</span></div>
+          <div class="kv"><span class="k">RAM</span><span class="v" id="vmRamText">-</span></div>
+          <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" id="vmRamBar"></div></div>
+        </div>
+      </div>
+    </section>
+
     <!-- Model Switcher (Hugging Face GGUF) -->
     <section class="panel">
       <div class="panel-head">
@@ -459,11 +482,14 @@
       const hasKey = apiKeyInput.value.trim() !== "";
       const btn = document.getElementById("updateBtn");
       if (btn) btn.disabled = !hasKey;
+      const vmPanel = document.getElementById("vmStatsPanel");
+      if (vmPanel) vmPanel.style.display = hasKey ? "block" : "none";
       if (!hasKey) {
         const badge = document.getElementById("versionBadge");
         if (badge) badge.style.display = "none";
       } else {
         checkUpdateStatus();
+        refreshVMStats();
       }
     }
 
@@ -970,11 +996,67 @@
       }
     }
 
+    function fmtUptime(sec) {
+      sec = Number(sec || 0);
+      if (sec <= 0) return "-";
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      return `${h}h ${m}m ${s}s`;
+    }
+
+    async function refreshVMStats() {
+      const key = apiKeyInput.value.trim();
+      const panel = document.getElementById("vmStatsPanel");
+      if (!key || !panel) return;
+      panel.style.display = "block";
+      const notice = document.getElementById("vmStatsNotice");
+      try {
+        const res = await fetch("/api/vm-stats", {
+          headers: { "Authorization": "Bearer " + key }
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          notice.style.display = "block";
+          if (res.status === 404) {
+            notice.textContent = "stats tersedia setelah provision berikutnya (info dasar GPU tetap tampil di kartu GPU /ps).";
+          } else {
+            notice.textContent = errData.error || "VM stats belum tersedia";
+          }
+          return;
+        }
+        const st = await res.json();
+        notice.style.display = "none";
+        document.getElementById("vmUptimeBadge").textContent = `Uptime: ${fmtUptime(st.uptime_seconds)}`;
+        document.getElementById("vmGpuUtil").textContent = `${st.gpu_util_percent ?? 0}%`;
+        document.getElementById("vmGpuTempPower").textContent = `${st.gpu_temp_c ?? 0}°C · ${st.gpu_power_w ?? 0} W`;
+
+        const vUsed = Number(st.vram_used_mb || 0);
+        const vTotal = Number(st.vram_total_mb || 0);
+        const vPct = vTotal > 0 ? Math.min(100, (vUsed / vTotal) * 100) : 0;
+        document.getElementById("vmVramText").textContent = vTotal > 0 ? `${vUsed} / ${vTotal} MB (${vPct.toFixed(1)}%)` : "-";
+        document.getElementById("vmVramBar").style.width = `${vPct.toFixed(1)}%`;
+
+        document.getElementById("vmCpuUtil").textContent = `${st.cpu_percent ?? 0}%`;
+        document.getElementById("vmDiskText").textContent = st.disk_total_gb ? `${st.disk_used_gb} / ${st.disk_total_gb} GB` : "-";
+
+        const rUsed = Number(st.ram_used_mb || 0);
+        const rTotal = Number(st.ram_total_mb || 0);
+        const rPct = rTotal > 0 ? Math.min(100, (rUsed / rTotal) * 100) : 0;
+        document.getElementById("vmRamText").textContent = rTotal > 0 ? `${rUsed} / ${rTotal} MB (${rPct.toFixed(1)}%)` : "-";
+        document.getElementById("vmRamBar").style.width = `${rPct.toFixed(1)}%`;
+      } catch (e) {
+        notice.style.display = "block";
+        notice.textContent = "VM stats tidak dapat dijangkau";
+      }
+    }
+
     syncUpdateButtonState();
     refresh();
     loadModelsCatalog();
     refreshLogs(false);
     setInterval(refresh, 5000);
+    setInterval(refreshVMStats, 5000);
     setInterval(() => refreshLogs(false), 15000);
   </script>
 </body>

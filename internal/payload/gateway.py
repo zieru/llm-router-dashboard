@@ -6,6 +6,7 @@ Listens on 127.0.0.1:8000 (IPv4) and exposes:
   - POST /v1/chat/completions (forwards tools, tool_choice, response_format, stream)
   - GET  /ps (GPU type, VRAM usage, model in VRAM, engine, context)
   - GET  /usage (accumulated input/output token counts, overall and per day)
+  - GET  /vm-stats (realtime GPU, VRAM, CPU, RAM, disk, uptime with ~2.5s cache)
 """
 
 import datetime
@@ -13,6 +14,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +28,10 @@ LISTEN_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("GATEWAY_PORT", "8000"))
 
 _usage_lock = threading.Lock()
+_vm_stats_lock = threading.Lock()
+_vm_stats_cache = {"ts": 0.0, "data": None}
+_prev_cpu_sample = None
+_start_monotonic = time.monotonic()
 
 
 def get_active_model():
@@ -138,6 +144,127 @@ def query_ollama_version():
         return "Ollama"
 
 
+def _read_cpu_percent():
+    global _prev_cpu_sample
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            line = f.readline().strip()
+        parts = line.split()
+        if parts[0] != "cpu":
+            return 0.0
+        vals = [int(x) for x in parts[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        if _prev_cpu_sample is None:
+            _prev_cpu_sample = (total, idle)
+            return 0.0
+        prev_total, prev_idle = _prev_cpu_sample
+        _prev_cpu_sample = (total, idle)
+        dt = total - prev_total
+        di = idle - prev_idle
+        if dt <= 0:
+            return 0.0
+        return round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1)
+    except Exception:
+        return 0.0
+
+
+def _read_mem_mb():
+    try:
+        info = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    num = int(v.strip().split()[0])
+                    info[k.strip()] = num
+        total_kb = info.get("MemTotal", 0)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        used_kb = max(0, total_kb - avail_kb)
+        return used_kb // 1024, total_kb // 1024
+    except Exception:
+        return 0, 0
+
+
+def _read_disk_gb():
+    try:
+        st = os.statvfs("/")
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = max(0, total - free)
+        gb = 1024 ** 3
+        return round(used / gb, 1), round(total / gb, 1)
+    except Exception:
+        return 0.0, 0.0
+
+
+def _read_uptime_seconds():
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return int(float(f.read().split()[0]))
+    except Exception:
+        return int(time.monotonic() - _start_monotonic)
+
+
+def _query_nvidia_vm_stats():
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="replace").strip()
+        if not out:
+            return {}
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        if len(parts) >= 5:
+            def _num(s, default=0.0):
+                try:
+                    return float(s)
+                except Exception:
+                    return default
+            return {
+                "gpu_util_percent": round(_num(parts[0]), 1),
+                "gpu_temp_c": round(_num(parts[1]), 1),
+                "gpu_power_w": round(_num(parts[2]), 1),
+                "vram_used_mb": int(_num(parts[3])),
+                "vram_total_mb": int(_num(parts[4])),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def get_vm_stats():
+    now = time.monotonic()
+    with _vm_stats_lock:
+        if _vm_stats_cache["data"] is not None and (now - _vm_stats_cache["ts"]) < 2.5:
+            return _vm_stats_cache["data"]
+
+        gpu = _query_nvidia_vm_stats()
+        ram_used, ram_total = _read_mem_mb()
+        disk_used, disk_total = _read_disk_gb()
+        data = {
+            "gpu_util_percent": gpu.get("gpu_util_percent", 0.0),
+            "gpu_temp_c": gpu.get("gpu_temp_c", 0.0),
+            "gpu_power_w": gpu.get("gpu_power_w", 0.0),
+            "vram_used_mb": gpu.get("vram_used_mb", 0),
+            "vram_total_mb": gpu.get("vram_total_mb", 0),
+            "cpu_percent": _read_cpu_percent(),
+            "ram_used_mb": ram_used,
+            "ram_total_mb": ram_total,
+            "disk_used_gb": disk_used,
+            "disk_total_gb": disk_total,
+            "uptime_seconds": _read_uptime_seconds(),
+        }
+        _vm_stats_cache["ts"] = now
+        _vm_stats_cache["data"] = data
+        return data
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -160,6 +287,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._handle_ps()
         elif path in ("/usage", "/v1/usage"):
             self._send_json(200, get_usage())
+        elif path in ("/vm-stats", "/v1/vm-stats"):
+            self._send_json(200, get_vm_stats())
         elif path in ("/health", "/"):
             self._send_json(200, {"status": "ok", "model": get_active_model()})
         else:

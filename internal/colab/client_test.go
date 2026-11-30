@@ -268,12 +268,14 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 	}
 	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 	client.SetSSHKeyPath("/custom/id_ed25519")
+	client.SetModelContext(49152)
 
 	if err := client.UploadAndSetup(context.Background(), acc, "colab_router_engine", "qwen3-vl-8b-uncensored", 10*time.Second); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	var sshCalls, scpCalls int
+	var sawContext bool
 	for _, c := range runner.calls {
 		if c.name == "ssh" {
 			sshCalls++
@@ -283,6 +285,9 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 			}
 			if !strings.Contains(joined, "root@colab-runtime") {
 				t.Fatalf("ssh call missing root@colab-runtime target: %s", joined)
+			}
+			if strings.Contains(joined, "MODEL_CONTEXT=49152") {
+				sawContext = true
 			}
 		}
 		if c.name == "scp" {
@@ -296,7 +301,7 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 			}
 		}
 	}
-	if sshCalls != 2 || scpCalls != 1 {
-		t.Fatalf("expected 2 ssh calls (mkdir + setup.sh) and 1 scp call, got ssh=%d scp=%d", sshCalls, scpCalls)
+	if sshCalls != 2 || scpCalls != 1 || !sawContext {
+		t.Fatalf("expected 2 ssh calls, 1 scp call, and MODEL_CONTEXT=49152, got ssh=%d scp=%d sawContext=%v", sshCalls, scpCalls, sawContext)
 	}
 }

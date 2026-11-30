@@ -86,6 +86,7 @@ func main() {
 
 	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.KeyringPython)
 	colabCli.SetSSHKeyPath(cfg.SSHKeyPath)
+	colabCli.SetModelContext(cfg.ModelContext)
 	cachePath := "models_cache.json"
 	if cfg.StateFile != "" {
 		cachePath = filepath.Join(filepath.Dir(cfg.StateFile), "models_cache.json")
@@ -100,6 +101,7 @@ func main() {
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
 		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
+		ctrlSrv.SetTunnelBaseURL(cfg.LocalTunnelBaseURL())
 		ctrlSrv.SetOnUpdateRestart(triggerReexec)
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -128,6 +130,7 @@ func main() {
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
 		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
+		ctrlSrv.SetTunnelBaseURL(cfg.LocalTunnelBaseURL())
 		ctrlSrv.SetOnUpdateRestart(triggerReexec)
 		dashSrv := dashboard.NewServer(cfg, store, logger)
 

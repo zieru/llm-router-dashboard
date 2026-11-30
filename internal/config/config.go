@@ -28,6 +28,7 @@ type Config struct {
 	PublicEndpointURL      string
 	APIKey                 string
 	ModelName              string
+	ModelContext           int
 	ProbeInterval          time.Duration
 	ProbeFailureThreshold  int
 	ProvisionTimeout       time.Duration
@@ -59,6 +60,7 @@ func Load(envPath string) (*Config, error) {
 		PublicEndpointURL:     strings.TrimRight(getEnv("PUBLIC_ENDPOINT_URL", "http://127.0.0.1:18000/v1"), "/"),
 		APIKey:                getEnv("GDQ_API_KEY", ""),
 		ModelName:             getEnv("MODEL_NAME", "qwen3-vl-8b-uncensored"),
+		ModelContext:          getEnvInt("MODEL_CONTEXT", 32768),
 		ProbeInterval:         time.Duration(getEnvInt("TUNNEL_PROBE_INTERVAL_SEC", 60)) * time.Second,
 		ProbeFailureThreshold: getEnvInt("TUNNEL_PROBE_FAILURE_THRESHOLD", 3),
 		ProvisionTimeout:      time.Duration(getEnvInt("PROVISION_TIMEOUT_SEC", 180)) * time.Second,
