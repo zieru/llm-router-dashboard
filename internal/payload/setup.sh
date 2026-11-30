@@ -16,6 +16,12 @@ mkdir -p "${MODEL_DIR}"
 
 echo "[setup] Checking Ollama installation..."
 if ! command -v ollama >/dev/null 2>&1; then
+  if ! command -v zstd >/dev/null 2>&1; then
+    echo "[setup] Installing zstd for Ollama extraction..."
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd
+    fi
+  fi
   echo "[setup] Installing Ollama..."
   curl -fsSL https://ollama.com/install.sh | sh
 fi
