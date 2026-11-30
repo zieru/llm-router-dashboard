@@ -337,9 +337,11 @@
         <h2>GPU (/ps)</h2>
         <div class="kv"><span class="k">GPU Type</span><span class="v" id="gpuType">-</span></div>
         <div class="kv"><span class="k">VRAM Used</span><span class="v" id="gpuVRAM">-</span></div>
+        <div class="kv"><span class="k">Processor</span><span class="v" id="gpuProcessor">-</span></div>
         <div class="kv"><span class="k">Model in VRAM</span><span class="v" id="gpuModel">-</span></div>
         <div class="kv"><span class="k">Engine</span><span class="v" id="gpuEngine">-</span></div>
         <div class="kv"><span class="k">Context</span><span class="v" id="gpuCtx">-</span></div>
+        <div id="gpuOffloadWarning" style="display:none;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.15);border:1px solid #ef4444;color:#fca5a5;font-size:0.78rem;font-weight:600;"></div>
       </div>
 
       <div class="card">
@@ -725,6 +727,20 @@
       const gpu = d.gpu || {};
       document.getElementById("gpuType").textContent = gpu.gpu_type || "-";
       document.getElementById("gpuVRAM").textContent = gpu.vram_used || "-";
+      const procEl = document.getElementById("gpuProcessor");
+      if (procEl) {
+        procEl.textContent = gpu.processor || "-";
+        procEl.style.color = gpu.offload_warning ? "#f87171" : (gpu.processor === "100% GPU" ? "#4ade80" : "");
+      }
+      const warnEl = document.getElementById("gpuOffloadWarning");
+      if (warnEl) {
+        if (gpu.offload_warning) {
+          warnEl.textContent = gpu.offload_warning;
+          warnEl.style.display = "block";
+        } else {
+          warnEl.style.display = "none";
+        }
+      }
       document.getElementById("gpuModel").textContent = gpu.model_in_vram || "-";
       document.getElementById("gpuEngine").textContent = gpu.engine || "-";
       document.getElementById("gpuCtx").textContent = gpu.context || "-";

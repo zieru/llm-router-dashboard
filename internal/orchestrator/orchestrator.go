@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -239,6 +240,7 @@ func (o *Orchestrator) step(ctx context.Context) error {
 				s.TunnelHealthy = true
 			})
 			o.logger.Printf("[orchestrator] Stage 4 Online: %s (%s) is serving", st.CurrentAccountName, st.SessionName)
+			o.logGPUOffloadStatus(ctx)
 			if !o.startupSweepDone {
 				o.startupSweepDone = true
 				o.sweepOrphans(ctx)
@@ -573,6 +575,35 @@ func (o *Orchestrator) checkLocalGateway(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized
 }
 
+func (o *Orchestrator) logGPUOffloadStatus(ctx context.Context) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.cfg.LocalTunnelBaseURL()+"/ps", nil)
+	if err != nil {
+		return
+	}
+	resp, err := o.httpCli.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var ps struct {
+		VRAMUsed       string `json:"vram_used"`
+		ModelInVRAM    string `json:"model_in_vram"`
+		Processor      string `json:"processor"`
+		OffloadWarning string `json:"offload_warning"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ps); err != nil || ps.Processor == "" {
+		return
+	}
+	if ps.OffloadWarning != "" {
+		o.logger.Printf("[orchestrator] %s (model=%s, vram=%s)", ps.OffloadWarning, ps.ModelInVRAM, ps.VRAMUsed)
+	} else {
+		o.logger.Printf("[orchestrator] GPU offload verified: %s (model=%s, vram=%s)", ps.Processor, ps.ModelInVRAM, ps.VRAMUsed)
+	}
+}
+
 // verifyAdoptedSession checks that a session loaded from state.json is still
 // alive in Colab before the tunnel tries to connect to it. It matches by saved
 // endpoint ID first, then by session name, then any active T4/GPU session (e.g.
@@ -813,6 +844,12 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 	})
 	o.logger.Printf("[orchestrator] model switched to %s (primary=%s, compat_alias=%s, num_ctx=%d)",
 		opt.Name, primaryModel, compatAlias, ctxLen)
+	go func() {
+		time.Sleep(4 * time.Second)
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer checkCancel()
+		o.logGPUOffloadStatus(checkCtx)
+	}()
 	return nil
 }
 

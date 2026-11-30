@@ -107,3 +107,34 @@ func TestDashboard_StatusAndHTML(t *testing.T) {
 		t.Fatalf("expected authenticated emails [acc1@example.com, -], got %+v", payload.Accounts)
 	}
 }
+
+func TestProbeGPU_OffloadWarningAnd100PercentGPU(t *testing.T) {
+	psBody := `{"gpu_type":"Tesla T4","vram_used":"13.8 GiB / 15.0 GiB","model_in_vram":"deepseek-r1-distill-qwen-14b-heretic","engine":"Ollama","context":32768,"models":[{"size":10000,"size_vram":7000}]}`
+	fakeGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(psBody))
+	}))
+	defer fakeGW.Close()
+
+	u, _ := url.Parse(fakeGW.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(&config.Config{TunnelLocalPort: port}, store, nil)
+
+	// 70% GPU / 30% CPU -> must report warning
+	gpu := srv.probeGPU()
+	if gpu.Processor != "30%/70% CPU/GPU" || gpu.OffloadWarning == "" {
+		t.Fatalf("expected CPU/GPU offload warning, got processor=%q warning=%q", gpu.Processor, gpu.OffloadWarning)
+	}
+
+	// 100% GPU -> no warning
+	psBody = `{"gpu_type":"Tesla T4","vram_used":"10.5 GiB / 15.0 GiB","model_in_vram":"deepseek-r1-distill-qwen-14b-heretic","processor":"100% GPU","gpu_percent":100,"engine":"Ollama","context":32768}`
+	gpu = srv.probeGPU()
+	if gpu.Processor != "100% GPU" || gpu.OffloadWarning != "" {
+		t.Fatalf("expected 100%% GPU with no warning, got processor=%q warning=%q", gpu.Processor, gpu.OffloadWarning)
+	}
+}
+

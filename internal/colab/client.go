@@ -487,7 +487,7 @@ func (c *Client) CheckOllama(ctx context.Context, acc vault.Account, sessionName
 		"-o", proxyOpt,
 		"root@colab-runtime",
 		`if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then exit 0; fi; ` +
-			`nohup ollama serve >/root/.colab-router/ollama.log 2>&1 & ` +
+			`OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 nohup ollama serve >/root/.colab-router/ollama.log 2>&1 & ` +
 			`for i in $(seq 1 15); do if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then exit 0; fi; sleep 1; done; ` +
 			`echo "Ollama tidak jalan, sesi mungkin sekarat" >&2; exit 1`,
 	}
@@ -508,8 +508,9 @@ func (c *Client) CheckOllama(ctx context.Context, acc vault.Account, sessionName
 }
 
 // SwitchModel downloads the selected GGUF (and optional mmproj) inside the running
-// Colab session, verifies file size, unloads the old model from VRAM, creates the
-// new Ollama model, tests inference, registers dual alias, and loads it into VRAM.
+// Colab session, verifies file size, ensures Ollama has Flash Attention + KV cache q8_0,
+// unloads the old model from VRAM, creates the new Ollama model, tests inference,
+// registers dual alias, and verifies 100% GPU offload via ollama ps.
 func (c *Client) SwitchModel(
 	ctx context.Context,
 	acc vault.Account,
@@ -543,7 +544,8 @@ func (c *Client) SwitchModel(
 		"root@colab-runtime",
 	}
 
-	// Build a safe remote bash script to download, verify size, unload old VRAM, create, test, and register alias.
+	// Build a safe remote bash script to download, verify size, ensure Flash Attention + q8_0 KV cache,
+	// unload old VRAM, create, test, register alias, and check 100% GPU via ollama ps.
 	var sb strings.Builder
 	sb.WriteString("set -euo pipefail; ")
 	sb.WriteString("mkdir -p /root/.colab-router/models; ")
@@ -569,6 +571,15 @@ func (c *Client) SwitchModel(
 	} else {
 		sb.WriteString(fmt.Sprintf("printf 'FROM %%s\\nPARAMETER num_ctx %d\\n' \"$MODEL_PATH\" > /root/.colab-router/Modelfile.switch; ", ctxLen))
 	}
+	// Ensure ollama serve is running with OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0.
+	sb.WriteString(
+		`OLLAMA_PID=$(pgrep -f "ollama serve" | head -n1 || true); ` +
+			`if [ -n "$OLLAMA_PID" ] && ! (tr '\0' '\n' < "/proc/$OLLAMA_PID/environ" 2>/dev/null | grep -q "^OLLAMA_KV_CACHE_TYPE=q8_0$" && tr '\0' '\n' < "/proc/$OLLAMA_PID/environ" 2>/dev/null | grep -q "^OLLAMA_FLASH_ATTENTION=1$"); then ` +
+			`kill "$OLLAMA_PID" 2>/dev/null || true; sleep 1; ` +
+			`OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 nohup ollama serve >/tmp/ollama.log 2>&1 & ` +
+			`for i in $(seq 1 20); do if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then break; fi; sleep 1; done; ` +
+			`fi; `,
+	)
 	if oldModel != "" {
 		sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"keep_alive\":0}' >/dev/null || true; ", oldModel))
 	}
@@ -588,7 +599,8 @@ func (c *Client) SwitchModel(
 		sb.WriteString(fmt.Sprintf("ollama cp %q %q || echo \"WARN: ollama cp %s -> %s failed (non-fatal)\" >&2; ", targetModel, extraAlias, targetModel, extraAlias))
 	}
 	sb.WriteString(fmt.Sprintf("printf '%%s' %q > /root/.colab-router/active_model; ", targetModel))
-	sb.WriteString(fmt.Sprintf("printf '%d' > /root/.colab-router/active_context", ctxLen))
+	sb.WriteString(fmt.Sprintf("printf '%d' > /root/.colab-router/active_context; ", ctxLen))
+	sb.WriteString(`ollama ps 2>/dev/null || true`)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

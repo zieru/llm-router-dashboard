@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -33,12 +34,15 @@ type GatewayStatus struct {
 
 // GPUStatus is populated from the Colab gateway's /ps endpoint.
 type GPUStatus struct {
-	Available   bool   `json:"available"`
-	GPUType     string `json:"gpu_type"`
-	VRAMUsed    string `json:"vram_used"`
-	ModelInVRAM string `json:"model_in_vram"`
-	Engine      string `json:"engine"`
-	Context     int    `json:"context"`
+	Available      bool   `json:"available"`
+	GPUType        string `json:"gpu_type"`
+	VRAMUsed       string `json:"vram_used"`
+	ModelInVRAM    string `json:"model_in_vram"`
+	Processor      string `json:"processor,omitempty"`
+	GPUPercent     int    `json:"gpu_percent,omitempty"`
+	OffloadWarning string `json:"offload_warning,omitempty"`
+	Engine         string `json:"engine"`
+	Context        int    `json:"context"`
 }
 
 // AccountView combines vault discovery with orchestrator failure state.
@@ -370,11 +374,18 @@ func (s *Server) probeGPU() GPUStatus {
 	}
 
 	var parsed struct {
-		GPUType     string `json:"gpu_type"`
-		VRAMUsed    string `json:"vram_used"`
-		ModelInVRAM string `json:"model_in_vram"`
-		Engine      string `json:"engine"`
-		Context     int    `json:"context"`
+		GPUType        string `json:"gpu_type"`
+		VRAMUsed       string `json:"vram_used"`
+		ModelInVRAM    string `json:"model_in_vram"`
+		Processor      string `json:"processor"`
+		GPUPercent     int    `json:"gpu_percent"`
+		OffloadWarning string `json:"offload_warning"`
+		Engine         string `json:"engine"`
+		Context        int    `json:"context"`
+		Models         []struct {
+			Size     int64 `json:"size"`
+			SizeVRAM int64 `json:"size_vram"`
+		} `json:"models"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return gpu
@@ -388,6 +399,29 @@ func (s *Server) probeGPU() GPUStatus {
 	}
 	if parsed.ModelInVRAM != "" {
 		gpu.ModelInVRAM = parsed.ModelInVRAM
+	}
+	if parsed.Processor != "" {
+		gpu.Processor = parsed.Processor
+		gpu.GPUPercent = parsed.GPUPercent
+		gpu.OffloadWarning = parsed.OffloadWarning
+	} else if len(parsed.Models) > 0 && parsed.Models[0].Size > 0 {
+		pct := int((parsed.Models[0].SizeVRAM*100 + parsed.Models[0].Size/2) / parsed.Models[0].Size)
+		if pct > 100 {
+			pct = 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		gpu.GPUPercent = pct
+		if pct == 100 {
+			gpu.Processor = "100% GPU"
+		} else if pct == 0 {
+			gpu.Processor = "100% CPU"
+			gpu.OffloadWarning = "WARNING: Model berjalan 100% CPU (tidak di GPU) — kecepatan sangat lambat!"
+		} else {
+			gpu.Processor = fmt.Sprintf("%d%%/%d%% CPU/GPU", 100-pct, pct)
+			gpu.OffloadWarning = fmt.Sprintf("WARNING: Model tidak 100%% GPU (%s) — layer jatuh ke CPU, kecepatan turun drastis!", gpu.Processor)
+		}
 	}
 	if parsed.Engine != "" {
 		gpu.Engine = parsed.Engine

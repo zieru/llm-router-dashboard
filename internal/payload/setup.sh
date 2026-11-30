@@ -27,8 +27,9 @@ if ! command -v ollama >/dev/null 2>&1; then
 fi
 
 if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-  echo "[setup] Starting ollama serve..."
-  OLLAMA_HOST=127.0.0.1:11434 nohup ollama serve >/tmp/ollama.log 2>&1 &
+  echo "[setup] Starting ollama serve (Flash Attention + KV Cache q8_0)..."
+  OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 \
+    nohup ollama serve >/tmp/ollama.log 2>&1 &
   for _ in $(seq 1 30); do
     if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
       break
@@ -57,6 +58,13 @@ echo "[setup] Warming model into VRAM..."
 curl -fsS http://127.0.0.1:11434/api/generate \
   -H "Content-Type: application/json" \
   -d "{\"model\":\"${MODEL_NAME}\",\"prompt\":\"\",\"keep_alive\":-1}" >/dev/null || true
+
+echo "[setup] Verifying GPU offload via ollama ps..."
+PS_OUT=$(ollama ps 2>/dev/null || true)
+echo "${PS_OUT}"
+if echo "${PS_OUT}" | grep -qi "CPU"; then
+  echo "[setup] WARNING: Model tidak 100% GPU (sebagian layer jatuh ke CPU)!" >&2
+fi
 
 echo "[setup] Starting OpenAI-compatible gateway on 127.0.0.1:8000..."
 pkill -f "gateway.py" >/dev/null 2>&1 || true

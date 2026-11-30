@@ -354,6 +354,12 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 	if !strings.Contains(script, `printf '49152' > /root/.colab-router/active_context`) {
 		t.Fatalf("missing active_context write in script: %s", script)
 	}
+	if !strings.Contains(script, `OLLAMA_FLASH_ATTENTION=1`) || !strings.Contains(script, `OLLAMA_KV_CACHE_TYPE=q8_0`) {
+		t.Fatalf("missing Flash Attention / KV cache q8_0 env in script: %s", script)
+	}
+	if !strings.Contains(script, `ollama ps`) {
+		t.Fatalf("missing ollama ps verification in script: %s", script)
+	}
 	if !strings.Contains(script, `ollama create "qwen3-vl-8b-uncensored" -f /root/.colab-router/Modelfile.switch`) {
 		t.Fatalf("missing primary ollama create in script: %s", script)
 	}

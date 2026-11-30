@@ -336,14 +336,34 @@ class GatewayHandler(BaseHTTPRequestHandler):
         ps_data = query_ollama_ps()
         models = ps_data.get("models") or []
         model_in_vram = ""
+        processor = ""
+        gpu_percent = 0
+        offload_warning = ""
         if models:
-            model_in_vram = models[0].get("name") or models[0].get("model") or ""
+            m0 = models[0]
+            model_in_vram = m0.get("name") or m0.get("model") or ""
+            total_size = int(m0.get("size") or 0)
+            vram_size = int(m0.get("size_vram") or 0)
+            if total_size > 0:
+                gpu_percent = min(100, max(0, round((vram_size * 100.0) / total_size)))
+                cpu_percent = 100 - gpu_percent
+                if cpu_percent == 0:
+                    processor = "100% GPU"
+                elif gpu_percent == 0:
+                    processor = "100% CPU"
+                    offload_warning = "WARNING: Model berjalan 100% CPU (tidak di GPU) — kecepatan sangat lambat!"
+                else:
+                    processor = f"{cpu_percent}%/{gpu_percent}% CPU/GPU"
+                    offload_warning = f"WARNING: Model tidak 100% GPU ({processor}) — layer jatuh ke CPU, kecepatan turun drastis!"
         payload = {
             "gpu_type": gpu["gpu_type"],
             "vram_used": gpu["vram_used"],
             "vram_used_mb": gpu["vram_used_mb"],
             "vram_total_mb": gpu["vram_total_mb"],
             "model_in_vram": model_in_vram,
+            "processor": processor,
+            "gpu_percent": gpu_percent,
+            "offload_warning": offload_warning,
             "engine": query_ollama_version(),
             "context": get_active_context(),
             "models": models,
