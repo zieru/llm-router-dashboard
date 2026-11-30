@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ type Supervisor struct {
 	httpClient      *http.Client
 	starter         Starter
 	sessionAliveFn  func(ctx context.Context, acc vault.Account, sessionName, sessionEndpoint string) (alive bool, checked bool)
+	portFreeFn      func(ctx context.Context, port int) error
 	restartCooldown time.Duration
 
 	mu             sync.Mutex
@@ -68,6 +71,7 @@ func NewSupervisor(cfg *config.Config, store *state.Store, colabCli *colab.Clien
 	}
 	s.starter = s.defaultStartSSH
 	s.sessionAliveFn = s.defaultCheckSessionAlive
+	s.portFreeFn = s.defaultEnsurePortFree
 	return s
 }
 
@@ -217,6 +221,16 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		}
 	}
 
+	if s.portFreeFn != nil && s.cfg.TunnelLocalPort > 0 {
+		if err := s.portFreeFn(ctx, s.cfg.TunnelLocalPort); err != nil {
+			s.logger.Printf("[tunnel] local port %d still busy before starting tunnel: %v", s.cfg.TunnelLocalPort, err)
+			_ = s.store.Update(func(cur *state.State) {
+				cur.TunnelHealthy = false
+			})
+			return
+		}
+	}
+
 	procCtx, cancel := context.WithCancel(ctx)
 	proc, err := s.starter(procCtx, targetAcc, st.SessionName)
 	if err != nil {
@@ -323,15 +337,17 @@ func (s *Supervisor) stopCurrentLocked() bool {
 
 type osTunnelProc struct {
 	cmd      *exec.Cmd
+	logger   *log.Logger
 	waitOnce sync.Once
 	waitErr  error
 	done     chan struct{}
 }
 
-func newOSTunnelProc(cmd *exec.Cmd) *osTunnelProc {
+func newOSTunnelProc(cmd *exec.Cmd, logger *log.Logger) *osTunnelProc {
 	return &osTunnelProc{
-		cmd:  cmd,
-		done: make(chan struct{}),
+		cmd:    cmd,
+		logger: logger,
+		done:   make(chan struct{}),
 	}
 }
 
@@ -345,10 +361,17 @@ func (p *osTunnelProc) Wait() error {
 
 func (p *osTunnelProc) Stop() error {
 	if p.cmd.Process != nil {
+		pid := p.cmd.Process.Pid
 		// Kill the entire process group so child `colab ssh --proxy-mode` also exits.
-		if pgid, err := syscall.Getpgid(p.cmd.Process.Pid); err == nil && pgid > 0 {
+		if pgid, err := syscall.Getpgid(pid); err == nil && pgid > 0 {
+			if p.logger != nil {
+				p.logger.Printf("[tunnel] stopping SSH tunnel pid=%d (pgid=%d)", pid, pgid)
+			}
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		} else {
+			if p.logger != nil {
+				p.logger.Printf("[tunnel] stopping SSH tunnel pid=%d", pid)
+			}
 			_ = p.cmd.Process.Kill()
 		}
 	}
@@ -359,15 +382,16 @@ func (p *osTunnelProc) Stop() error {
 	return nil
 }
 
-// BuildSSHArgs constructs the SSH arguments using explicit 127.0.0.1 (never localhost),
-// the configured SSH private key (-i), `colab ssh --proxy-mode` as ProxyCommand,
-// and target `root@colab-runtime`.
+// BuildSSHArgs constructs the SSH arguments using explicit IPv4 (-4) and 127.0.0.1
+// (never localhost), the configured SSH private key (-i), `colab ssh --proxy-mode`
+// as ProxyCommand, and target `root@colab-runtime`.
 func BuildSSHArgs(localPort, remotePort int, sshKeyPath, proxyCommand string) []string {
 	if sshKeyPath == "" {
 		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
 	}
 	forward := fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remotePort)
 	return []string{
+		"-4",
 		"-i", sshKeyPath,
 		"-N",
 		"-o", "ExitOnForwardFailure=yes",
@@ -393,34 +417,141 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	s.logger.Printf("[tunnel] started SSH tunnel 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
-		s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
-	return newOSTunnelProc(cmd), nil
+	s.logger.Printf("[tunnel] started SSH tunnel pid=%d 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
+		cmd.Process.Pid, s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
+	return newOSTunnelProc(cmd, s.logger), nil
 }
 
 // cleanupOrphanedSSH terminates stale/orphaned `colab ssh --proxy-mode` (and its
 // parent-less ssh) processes targeting the configured session name from previous
-// router runs, leaving interactive user SSH sessions untouched.
+// router runs, leaving interactive user SSH sessions untouched, and frees the
+// configured local tunnel port if still held by a stale process.
 func (s *Supervisor) cleanupOrphanedSSH(ctx context.Context) {
 	sessionName := s.cfg.SessionName
 	if sessionName == "" {
 		sessionName = "colab_router_engine"
 	}
+	s.logger.Printf("[tunnel] startup cleanup: scanning orphaned colab SSH processes and port %d holders", s.cfg.TunnelLocalPort)
 	pids := findOrphanedColabSSHPIDs("/proc", os.Getpid(), sessionName)
-	if len(pids) == 0 {
-		return
-	}
 	for _, pid := range pids {
 		s.logger.Printf("[tunnel] killing orphaned colab SSH process pid=%d for session %s", pid, sessionName)
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
-	if s.restartCooldown > 0 {
+	if len(pids) > 0 && s.restartCooldown > 0 {
 		s.logger.Printf("[tunnel] waiting %s after cleaning %d orphaned SSH process(es)", s.restartCooldown, len(pids))
 		select {
 		case <-ctx.Done():
 		case <-time.After(s.restartCooldown):
 		}
 	}
+	if s.portFreeFn != nil && s.cfg.TunnelLocalPort > 0 {
+		if err := s.portFreeFn(ctx, s.cfg.TunnelLocalPort); err != nil {
+			s.logger.Printf("[tunnel] startup port %d cleanup warning: %v", s.cfg.TunnelLocalPort, err)
+		}
+	}
+}
+
+var ssPIDRegexp = regexp.MustCompile(`pid=(\d+)`)
+
+func parseSSPIDs(out string) []int {
+	seen := make(map[int]struct{})
+	var pids []int
+	for _, m := range ssPIDRegexp.FindAllStringSubmatch(out, -1) {
+		pid, err := strconv.Atoi(m[1])
+		if err != nil || pid <= 1 {
+			continue
+		}
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func parseLsofPIDs(out string) []int {
+	seen := make(map[int]struct{})
+	var pids []int
+	for _, line := range strings.Fields(out) {
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || pid <= 1 {
+			continue
+		}
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func findPortHolderPIDs(ctx context.Context, port int) []int {
+	selfPID := os.Getpid()
+	filter := fmt.Sprintf("sport = :%d", port)
+	if out, err := exec.CommandContext(ctx, "ss", "-ltnp", filter).CombinedOutput(); err == nil {
+		var pids []int
+		for _, pid := range parseSSPIDs(string(out)) {
+			if pid != selfPID {
+				pids = append(pids, pid)
+			}
+		}
+		if len(pids) > 0 {
+			return pids
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "lsof", "-t", fmt.Sprintf("-iTCP:%d", port), "-sTCP:LISTEN").CombinedOutput(); err == nil {
+		var pids []int
+		for _, pid := range parseLsofPIDs(string(out)) {
+			if pid != selfPID {
+				pids = append(pids, pid)
+			}
+		}
+		return pids
+	}
+	return nil
+}
+
+func isTCPPortFree(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func (s *Supervisor) defaultEnsurePortFree(ctx context.Context, port int) error {
+	if isTCPPortFree(port) {
+		return nil
+	}
+
+	pids := findPortHolderPIDs(ctx, port)
+	selfPID := os.Getpid()
+	selfPgid, _ := syscall.Getpgid(selfPID)
+	for _, pid := range pids {
+		if pid <= 1 || pid == selfPID {
+			continue
+		}
+		s.logger.Printf("[tunnel] killing stale process pid=%d holding local port %d", pid, port)
+		if pgid, err := syscall.Getpgid(pid); err == nil && pgid > 0 && pgid != selfPgid {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		} else {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+
+	for i := 0; i < 10; i++ {
+		if isTCPPortFree(port) {
+			s.logger.Printf("[tunnel] local port %d is now free", port)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("local port %d remains in use after killing holder pids %v", port, pids)
 }
 
 func findOrphanedColabSSHPIDs(procRoot string, selfPID int, sessionName string) []int {

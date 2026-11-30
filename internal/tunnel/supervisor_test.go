@@ -26,6 +26,9 @@ func TestBuildSSHArgs_UsesExplicitIPv4AndProxyCommand(t *testing.T) {
 	if strings.Contains(joined, "localhost") {
 		t.Fatalf("SSH args must never use localhost (IPv6 ::1 bug): %s", joined)
 	}
+	if !strings.Contains(joined, "-4 ") && !strings.HasPrefix(joined, "-4") {
+		t.Fatalf("missing -4 (IPv4 only) flag in %s", joined)
+	}
 	if !strings.Contains(joined, "-i /home/zieru/.ssh/id_ed25519") {
 		t.Fatalf("missing -i identity flag in %s", joined)
 	}
@@ -140,6 +143,14 @@ func TestSupervisor_ProbeFailuresTriggerRestart(t *testing.T) {
 	sup := NewSupervisor(cfg, store, colab.NewClient("colab", ""), nil)
 	sup.restartCooldown = 0
 	sup.sessionAliveFn = nil
+	var portClears atomic.Int32
+	sup.portFreeFn = func(_ context.Context, gotPort int) error {
+		if gotPort != port {
+			t.Fatalf("portFreeFn got port %d, want %d", gotPort, port)
+		}
+		portClears.Add(1)
+		return nil
+	}
 	var starts atomic.Int32
 	sup.starter = func(_ context.Context, _ vault.Account, _ string) (TunnelProcess, error) {
 		starts.Add(1)
@@ -148,8 +159,8 @@ func TestSupervisor_ProbeFailuresTriggerRestart(t *testing.T) {
 
 	ctx := context.Background()
 	sup.reconcile(ctx, false)
-	if starts.Load() != 1 {
-		t.Fatalf("expected 1 initial start, got %d", starts.Load())
+	if starts.Load() != 1 || portClears.Load() != 1 {
+		t.Fatalf("expected 1 initial start and 1 port clear, got starts=%d clears=%d", starts.Load(), portClears.Load())
 	}
 
 	// 401 Unauthorized means tunnel + gateway are alive -> healthy, no restart.
@@ -173,10 +184,10 @@ func TestSupervisor_ProbeFailuresTriggerRestart(t *testing.T) {
 		t.Fatalf("expected no restart before threshold, got %d starts", starts.Load())
 	}
 
-	// 3rd failure should trigger restart.
+	// 3rd failure should trigger restart and port cleanup.
 	sup.probeAndHeal(ctx)
-	if starts.Load() != 2 {
-		t.Fatalf("expected restart on 3rd failure, got %d starts", starts.Load())
+	if starts.Load() != 2 || portClears.Load() != 2 {
+		t.Fatalf("expected restart and port clear on 3rd failure, got starts=%d clears=%d", starts.Load(), portClears.Load())
 	}
 }
 
@@ -231,3 +242,100 @@ func TestSupervisor_ClearsDeadSessionBeforeTunnel(t *testing.T) {
 		t.Fatalf("expected dead session state cleared to waiting_for_gpu, got %+v", st)
 	}
 }
+
+func TestParseSSPIDsAndLsofPIDs(t *testing.T) {
+	ssOut := `State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+LISTEN 0      128        127.0.0.1:18000      0.0.0.0:*     users:(("ssh",pid=8312,fd=4),("ssh",pid=8312,fd=5))
+LISTEN 0      128            [::1]:18000         [::]:*     users:(("ssh",pid=9001,fd=6))`
+	gotSS := parseSSPIDs(ssOut)
+	if len(gotSS) != 2 || gotSS[0] != 8312 || gotSS[1] != 9001 {
+		t.Fatalf("parseSSPIDs = %v, want [8312 9001]", gotSS)
+	}
+
+	lsofOut := "8312\n9001\n8312\n"
+	gotLsof := parseLsofPIDs(lsofOut)
+	if len(gotLsof) != 2 || gotLsof[0] != 8312 || gotLsof[1] != 9001 {
+		t.Fatalf("parseLsofPIDs = %v, want [8312 9001]", gotLsof)
+	}
+}
+
+func TestSupervisor_HalfDeadTunnelTriggersRestart(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	accDir := filepath.Join(vaultDir, "acc1")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a half-dead tunnel: TCP port is open and accepting connections,
+	// but immediately drops the connection (EOF / connection reset by peer).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+	})
+
+	cfg := &config.Config{
+		VaultDir:              vaultDir,
+		TunnelLocalPort:       port,
+		RemoteGatewayPort:     8000,
+		ProbeInterval:         time.Minute,
+		ProbeFailureThreshold: 3,
+	}
+
+	sup := NewSupervisor(cfg, store, colab.NewClient("colab", ""), nil)
+	sup.restartCooldown = 0
+	sup.sessionAliveFn = nil
+	var portClears atomic.Int32
+	sup.portFreeFn = func(_ context.Context, _ int) error {
+		portClears.Add(1)
+		return nil
+	}
+	var procs []*fakeProc
+	sup.starter = func(_ context.Context, _ vault.Account, _ string) (TunnelProcess, error) {
+		p := newFakeProc()
+		procs = append(procs, p)
+		return p, nil
+	}
+
+	ctx := context.Background()
+	sup.reconcile(ctx, false)
+	if len(procs) != 1 {
+		t.Fatalf("expected 1 initial tunnel, got %d", len(procs))
+	}
+
+	// 3 consecutive half-dead probe failures should force-stop the stuck tunnel and restart.
+	sup.probeAndHeal(ctx)
+	sup.probeAndHeal(ctx)
+	sup.probeAndHeal(ctx)
+
+	if !procs[0].stopped.Load() {
+		t.Fatalf("expected stuck half-dead tunnel proc to be stopped")
+	}
+	if len(procs) != 2 || portClears.Load() != 2 {
+		t.Fatalf("expected forced restart + port clear on half-dead tunnel, got procs=%d clears=%d", len(procs), portClears.Load())
+	}
+}
+
