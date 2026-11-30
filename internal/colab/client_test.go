@@ -365,18 +365,28 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 func TestEnsureSessionMappingInDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sessions.json")
-	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"colab_router_engine": "m-s-usc1c10"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureSessionMappingInDir(dir, "colab_router_engine", "gpu-t4-s-abc"); err != nil {
+	repaired, err := ensureSessionMappingInDir(dir, "colab_router_engine", "gpu-t4-s-usw1b0-6lqzaum4faat")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !repaired {
+		t.Fatalf("expected repaired=true when sessions.json pointed to stale m-s-usc1c10")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"colab_router_engine": "gpu-t4-s-abc"`) {
+	if !strings.Contains(string(raw), `"colab_router_engine": "gpu-t4-s-usw1b0-6lqzaum4faat"`) {
 		t.Fatalf("unexpected sessions.json content: %s", string(raw))
+	}
+
+	// Second call when already matching should report repaired=false.
+	repaired2, err := ensureSessionMappingInDir(dir, "colab_router_engine", "gpu-t4-s-usw1b0-6lqzaum4faat")
+	if err != nil || repaired2 {
+		t.Fatalf("expected repaired=false, err=nil when already matching, got repaired=%v err=%v", repaired2, err)
 	}
 }
 

@@ -67,8 +67,11 @@ type Client struct {
 	keyringPython string
 	sshKeyPath    string
 	modelContext  int
-	runner        Runner
-	deployMu      sync.Mutex
+	runner         Runner
+	deployMu       sync.Mutex
+	sessionsMu     sync.Mutex
+	lockedSession  string
+	lockedEndpoint string
 }
 
 // NewClient creates a Colab CLI client.
@@ -114,6 +117,7 @@ func NewClientWithRunner(bin, keyringPython string, runner Runner) *Client {
 func (c *Client) DeployToken(ctx context.Context, acc vault.Account) error {
 	c.deployMu.Lock()
 	defer c.deployMu.Unlock()
+	defer c.enforceLockedSessionMapping()
 
 	clearCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -307,6 +311,7 @@ func (c *Client) ListSessions(ctx context.Context, acc vault.Account) ([]Session
 }
 
 func (c *Client) listSessionsWithEnv(ctx context.Context, env []string) ([]SessionInfo, error) {
+	defer c.enforceLockedSessionMapping()
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -343,6 +348,7 @@ func IsGPUSession(s SessionInfo) bool {
 // StopEndpoint unassigns a Colab runtime by its endpoint ID (e.g. gpu-t4-s-...),
 // falling back to --session if --endpoint is not supported by the CLI version.
 func (c *Client) StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error {
+	defer c.enforceLockedSessionMapping()
 	if endpoint == "" {
 		return errors.New("empty endpoint ID")
 	}
@@ -673,40 +679,107 @@ func parseSessionsTable(raw string) []SessionInfo {
 	return sessions
 }
 
+// SetActiveSessionLock locks the active session name -> endpoint mapping so
+// subsequent `colab sessions` / `colab stop` / token swaps cannot overwrite it.
+func (c *Client) SetActiveSessionLock(sessionName, endpoint string) {
+	c.sessionsMu.Lock()
+	c.lockedSession = sessionName
+	c.lockedEndpoint = endpoint
+	c.sessionsMu.Unlock()
+	if sessionName != "" && endpoint != "" {
+		_, _ = c.EnsureAndVerifySessionMapping(sessionName, endpoint)
+	}
+}
+
+func (c *Client) enforceLockedSessionMapping() {
+	c.sessionsMu.Lock()
+	name := c.lockedSession
+	ep := c.lockedEndpoint
+	c.sessionsMu.Unlock()
+	if name != "" && ep != "" {
+		_, _ = c.EnsureAndVerifySessionMapping(name, ep)
+	}
+}
+
 // EnsureSessionMapping restores <sessionName> -> <endpoint> in ~/.config/colab-cli/sessions.json
-// when the CLI's local name mapping was cleared (e.g. "{}" after token rotation/restart).
+// when the CLI's local name mapping was cleared or overwritten.
 func (c *Client) EnsureSessionMapping(sessionName, endpoint string) error {
+	_, err := c.EnsureAndVerifySessionMapping(sessionName, endpoint)
+	return err
+}
+
+// EnsureAndVerifySessionMapping checks ~/.config/colab-cli/sessions.json, repairs
+// any missing/drifted mapping for sessionName so it matches endpoint, and re-reads
+// the file to verify the mapping matches before SSH starts.
+func (c *Client) EnsureAndVerifySessionMapping(sessionName, endpoint string) (repaired bool, err error) {
 	if sessionName == "" || endpoint == "" {
-		return nil
+		return false, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.Getenv("HOME")
 	}
 	if home == "" {
-		return errors.New("cannot determine HOME for sessions.json")
+		return false, errors.New("cannot determine HOME for sessions.json")
 	}
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
 	return ensureSessionMappingInDir(filepath.Join(home, ".config", "colab-cli"), sessionName, endpoint)
 }
 
-func ensureSessionMappingInDir(configDir, sessionName, endpoint string) error {
+func readMappedEndpoint(val any) string {
+	switch v := val.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		if ep, ok := v["endpoint"].(string); ok {
+			return strings.TrimSpace(ep)
+		}
+	}
+	return ""
+}
+
+func ensureSessionMappingInDir(configDir, sessionName, endpoint string) (bool, error) {
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return err
+		return false, err
 	}
 	path := filepath.Join(configDir, "sessions.json")
 	data := make(map[string]any)
 	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 		_ = json.Unmarshal(raw, &data)
 	}
-	if cur, ok := data[sessionName].(string); ok && cur == endpoint {
-		return nil
+	if readMappedEndpoint(data[sessionName]) == endpoint {
+		return false, nil
 	}
-	data[sessionName] = endpoint
+
+	if existingMap, ok := data[sessionName].(map[string]any); ok {
+		existingMap["endpoint"] = endpoint
+		data[sessionName] = existingMap
+	} else {
+		data[sessionName] = endpoint
+	}
+
 	encoded, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
-	return os.WriteFile(path, encoded, 0o600)
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		return false, err
+	}
+
+	// Re-read and verify the written mapping matches endpoint.
+	verifyRaw, err := os.ReadFile(path)
+	if err != nil {
+		return true, fmt.Errorf("verify sessions.json readback: %w", err)
+	}
+	var verifyData map[string]any
+	if err := json.Unmarshal(verifyRaw, &verifyData); err != nil {
+		return true, fmt.Errorf("verify sessions.json parse: %w", err)
+	}
+	if got := readMappedEndpoint(verifyData[sessionName]); got != endpoint {
+		return true, fmt.Errorf("sessions.json verification mismatch for %s: got %q, want %q", sessionName, got, endpoint)
+	}
+	return true, nil
 }
 
 // FindActiveSSHSessions scans /proc for live `colab ssh` or `ssh ... root@colab-runtime`

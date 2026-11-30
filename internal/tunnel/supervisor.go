@@ -231,6 +231,23 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		}
 	}
 
+	if st.SessionEndpoint != "" && s.colabCli != nil {
+		s.colabCli.SetActiveSessionLock(st.SessionName, st.SessionEndpoint)
+		repaired, mapErr := s.colabCli.EnsureAndVerifySessionMapping(st.SessionName, st.SessionEndpoint)
+		if mapErr != nil {
+			s.logger.Printf("[tunnel] failed to verify sessions.json mapping %s -> %s: %v", st.SessionName, st.SessionEndpoint, mapErr)
+			_ = s.store.Update(func(cur *state.State) {
+				cur.TunnelHealthy = false
+			})
+			return
+		}
+		if repaired {
+			s.logger.Printf("[tunnel] repaired sessions.json drift -> locked %s -> %s before starting SSH", st.SessionName, st.SessionEndpoint)
+		} else {
+			s.logger.Printf("[tunnel] verified sessions.json mapping %s -> %s", st.SessionName, st.SessionEndpoint)
+		}
+	}
+
 	procCtx, cancel := context.WithCancel(ctx)
 	proc, err := s.starter(procCtx, targetAcc, st.SessionName)
 	if err != nil {
@@ -273,6 +290,14 @@ func (s *Supervisor) probeAndHeal(ctx context.Context) {
 
 	if paused || !hasProc || sess == "" {
 		return
+	}
+
+	if st := s.store.Snapshot(); st.SessionEndpoint != "" && st.SessionName != "" && s.colabCli != nil {
+		if repaired, mapErr := s.colabCli.EnsureAndVerifySessionMapping(st.SessionName, st.SessionEndpoint); mapErr != nil {
+			s.logger.Printf("[tunnel] sessions.json verify warning: %v", mapErr)
+		} else if repaired {
+			s.logger.Printf("[tunnel] detected sessions.json drift during health probe; restored %s -> %s", st.SessionName, st.SessionEndpoint)
+		}
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/v1/models", s.cfg.TunnelLocalPort)

@@ -26,6 +26,7 @@ type ColabBackend interface {
 	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
 	CheckOllama(ctx context.Context, acc vault.Account, sessionName, sshKeyPath string) error
 	EnsureSessionMapping(sessionName, endpoint string) error
+	SetActiveSessionLock(sessionName, endpoint string)
 	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, modelContext int, expectedSizeBytes int64, timeout time.Duration) error
 }
 
@@ -604,6 +605,7 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 				})
 			}
 			if matched.Endpoint != "" {
+				o.backend.SetActiveSessionLock(st.SessionName, matched.Endpoint)
 				if mapErr := o.backend.EnsureSessionMapping(st.SessionName, matched.Endpoint); mapErr != nil {
 					o.logger.Printf("[orchestrator] warning: could not restore sessions.json mapping %s -> %s: %v", st.SessionName, matched.Endpoint, mapErr)
 				} else if matched.Name == "" || matched.Name == "[?]" || matched.Name == "?" {
@@ -627,6 +629,7 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 }
 
 func (o *Orchestrator) clearDeadSession(reason string) {
+	o.backend.SetActiveSessionLock("", "")
 	_ = o.store.Update(func(s *state.State) {
 		s.SessionName = ""
 		s.SessionEndpoint = ""
@@ -882,14 +885,11 @@ func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 }
 
 func sessionHasActiveSSH(s colab.SessionInfo, activeSSHCmds []string) bool {
-	if len(activeSSHCmds) == 0 {
+	if len(activeSSHCmds) == 0 || s.Endpoint == "" {
 		return false
 	}
 	for _, cmd := range activeSSHCmds {
-		if s.Endpoint != "" && strings.Contains(cmd, s.Endpoint) {
-			return true
-		}
-		if s.Name != "" && s.Name != "?" && s.Name != "[?]" && strings.Contains(cmd, s.Name) {
+		if strings.Contains(cmd, s.Endpoint) {
 			return true
 		}
 	}

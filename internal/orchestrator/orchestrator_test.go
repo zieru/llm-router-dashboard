@@ -71,6 +71,8 @@ func (f *fakeBackend) EnsureSessionMapping(sessionName, endpoint string) error {
 	return nil
 }
 
+func (f *fakeBackend) SetActiveSessionLock(_, _ string) {}
+
 func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _, _ string, modelContext int, _ int64, _ time.Duration) error {
 	f.switchCalls++
 	f.lastSwitchCtx = modelContext
@@ -648,7 +650,8 @@ func TestOrchestrator_SweepOrphansSkipsActiveSSHSessions(t *testing.T) {
 			if acc.Name == "shift1" {
 				return []colab.SessionInfo{
 					{Name: "colab_router_engine", Endpoint: "gpu-t4-active", Hardware: "T4"},
-					{Name: "?", Endpoint: "gpu-t4-orphan", Hardware: "T4"},
+					{Name: "colab_router_engine", Endpoint: "m-s-usc1c10", Hardware: "T4"},
+					{Name: "?", Endpoint: "m-s-use5c0", Hardware: "T4"},
 				}, nil
 			}
 			return []colab.SessionInfo{
@@ -660,13 +663,18 @@ func TestOrchestrator_SweepOrphansSkipsActiveSSHSessions(t *testing.T) {
 	cfg := &config.Config{VaultDir: vaultDir}
 	orch := New(cfg, store, fb, nil, nil)
 	orch.activeSSHFn = func() []string {
-		return []string{"colab ssh --proxy-mode -s ssh_alive_session"}
+		return []string{
+			"colab ssh --proxy-mode -s colab_router_engine",
+			"ssh root@colab-runtime gpu-t4-ssh-alive",
+		}
 	}
 
 	orch.sweepOrphans(context.Background())
 
-	if len(fb.stoppedEndpoints) != 1 || fb.stoppedEndpoints[0] != "shift1:gpu-t4-orphan" {
-		t.Fatalf("expected only shift1:gpu-t4-orphan stopped (skipping active SSH), got %v", fb.stoppedEndpoints)
+	if len(fb.stoppedEndpoints) != 2 ||
+		fb.stoppedEndpoints[0] != "shift1:m-s-usc1c10" ||
+		fb.stoppedEndpoints[1] != "shift1:m-s-use5c0" {
+		t.Fatalf("expected both m-s-usc1c10 and m-s-use5c0 stopped (skipping active & endpoint-matched SSH), got %v", fb.stoppedEndpoints)
 	}
 }
 
