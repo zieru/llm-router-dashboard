@@ -117,46 +117,53 @@ func (m *Manager) FindByID(ctx context.Context, id string) (ModelOption, bool) {
 	return ModelOption{}, false
 }
 
+func makeTextModel(id, name, repo, ggufFile string, sizeBytes int64) ModelOption {
+	opt := ModelOption{
+		ID:        id,
+		Name:      name,
+		Repo:      repo,
+		GGUFFile:  ggufFile,
+		GGUFURL:   fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", repo, ggufFile),
+		Quant:     "Q4_K_M",
+		SizeBytes: sizeBytes,
+		Vision:    false,
+	}
+	EvaluateT4(&opt)
+	return opt
+}
+
 // BuiltinModels returns curated T4-compatible built-in models that are always
 // included in the catalog regardless of Hugging Face search ranking or cache age.
 func BuiltinModels() []ModelOption {
-	heretic := ModelOption{
-		ID:        "deepseek-r1-distill-qwen-14b-heretic",
-		Name:      "DeepSeek-R1-Distill-Qwen-14B-heretic (Q4_K_M, text-only)",
-		Repo:      "saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic",
-		GGUFFile:  "DeepSeek-R1-Distill-Qwen-14B-heretic-Q4_K_M.gguf",
-		GGUFURL:   "https://huggingface.co/saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic/resolve/main/DeepSeek-R1-Distill-Qwen-14B-heretic-Q4_K_M.gguf",
-		Quant:     "Q4_K_M",
-		SizeBytes: 8_988_110_144,
-		Vision:    false,
-	}
-	EvaluateT4(&heretic)
+	return []ModelOption{
+		DefaultModelOption(),
 
-	abliterated := ModelOption{
-		ID:        "deepseek-r1-distill-qwen-14b-abliterated",
-		Name:      "DeepSeek-R1-Distill-Qwen-14B-abliterated (Q4_K_M, text-only)",
-		Repo:      "mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF",
-		GGUFFile:  "DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf",
-		GGUFURL:   "https://huggingface.co/mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf",
-		Quant:     "Q4_K_M",
-		SizeBytes: 8_988_110_880,
-		Vision:    false,
-	}
-	EvaluateT4(&abliterated)
+		// DeepSeek-R1-Distill (Heretic / Abliterated)
+		makeTextModel("deepseek-r1-distill-qwen-7b-heretic", "DeepSeek-R1-Distill-Qwen-7B-heretic (Q4_K_M, text-only)", "saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic", "DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf", 4_683_073_408),
+		makeTextModel("deepseek-r1-distill-qwen-14b-heretic", "DeepSeek-R1-Distill-Qwen-14B-heretic (Q4_K_M, text-only)", "saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic", "DeepSeek-R1-Distill-Qwen-14B-heretic-Q4_K_M.gguf", 8_988_110_144),
+		makeTextModel("deepseek-r1-distill-qwen-14b-abliterated", "DeepSeek-R1-Distill-Qwen-14B-abliterated (Q4_K_M, text-only)", "mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF", "DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf", 8_988_110_880),
 
-	heretic7B := ModelOption{
-		ID:        "deepseek-r1-distill-qwen-7b-heretic",
-		Name:      "DeepSeek-R1-Distill-Qwen-7B-heretic (Q4_K_M, text-only)",
-		Repo:      "saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic",
-		GGUFFile:  "DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf",
-		GGUFURL:   "https://huggingface.co/saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic/resolve/main/DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf",
-		Quant:     "Q4_K_M",
-		SizeBytes: 4_683_073_408,
-		Vision:    false,
-	}
-	EvaluateT4(&heretic7B)
+		// Kelas 14B (kualitas terbaik yang muat T4)
+		makeTextModel("qwen2.5-14b-instruct-abliterated", "Qwen2.5-14B-Instruct-abliterated (Q4_K_M, text-only)", "mradermacher/Qwen2.5-14B-Instruct-abliterated-GGUF", "Qwen2.5-14B-Instruct-abliterated.Q4_K_M.gguf", 8_988_111_264),
+		makeTextModel("qwen2.5-14b-instruct", "Qwen2.5-14B-Instruct (Q4_K_M, text-only)", "bartowski/Qwen2.5-14B-Instruct-GGUF", "Qwen2.5-14B-Instruct-Q4_K_M.gguf", 8_988_110_976),
+		makeTextModel("qwen2.5-coder-14b-instruct-abliterated", "Qwen2.5-Coder-14B-Instruct-abliterated (Q4_K_M, text-only)", "mradermacher/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF", "Qwen2.5-Coder-14B-Instruct-abliterated.Q4_K_M.gguf", 8_988_111_360),
+		makeTextModel("qwen2.5-coder-14b-instruct", "Qwen2.5-Coder-14B-Instruct (Q4_K_M, text-only)", "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF", "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf", 8_988_111_072),
+		makeTextModel("qwen3-14b-abliterated", "Qwen3-14B-abliterated (Q4_K_M, text-only)", "mradermacher/Qwen3-14B-abliterated-GGUF", "Qwen3-14B-abliterated.Q4_K_M.gguf", 9_001_753_408),
+		makeTextModel("qwen3-14b", "Qwen3-14B (Q4_K_M, text-only)", "Qwen/Qwen3-14B-GGUF", "Qwen3-14B-Q4_K_M.gguf", 9_001_752_960),
+		makeTextModel("phi-4-14b", "Phi-4-14B (Q4_K_M, text-only)", "bartowski/phi-4-GGUF", "phi-4-Q4_K_M.gguf", 9_053_114_816),
 
-	return []ModelOption{DefaultModelOption(), heretic7B, heretic, abliterated}
+		// Kelas 7B-9B (lebih cepat, tetap mampu)
+		makeTextModel("deepseek-r1-distill-llama-8b-heretic", "DeepSeek-R1-Distill-Llama-8B-heretic (Q4_K_M, text-only)", "saidutta69/DeepSeek-R1-Distill-Llama-8B-heretic", "DeepSeek-R1-Distill-Llama-8B-heretic-Q4_K_M.gguf", 4_920_736_608),
+		makeTextModel("deepseek-r1-distill-llama-8b", "DeepSeek-R1-Distill-Llama-8B (Q4_K_M, text-only)", "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF", "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf", 4_920_736_608),
+		makeTextModel("qwen2.5-7b-instruct-abliterated", "Qwen2.5-7B-Instruct-abliterated (Q4_K_M, text-only)", "mradermacher/Qwen2.5-7B-Instruct-abliterated-GGUF", "Qwen2.5-7B-Instruct-abliterated.Q4_K_M.gguf", 4_683_074_560),
+		makeTextModel("qwen2.5-7b-instruct", "Qwen2.5-7B-Instruct (Q4_K_M, text-only)", "bartowski/Qwen2.5-7B-Instruct-GGUF", "Qwen2.5-7B-Instruct-Q4_K_M.gguf", 4_683_074_240),
+		makeTextModel("mistral-7b-instruct-v0.3", "Mistral-7B-Instruct-v0.3 (Q4_K_M, text-only)", "bartowski/Mistral-7B-Instruct-v0.3-GGUF", "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf", 4_372_812_000),
+		makeTextModel("gemma-2-9b-it", "Gemma-2-9B-IT (Q4_K_M, text-only)", "bartowski/gemma-2-9b-it-GGUF", "gemma-2-9b-it-Q4_K_M.gguf", 5_761_057_728),
+		makeTextModel("llama-3.1-8b-instruct", "Llama-3.1-8B-Instruct (Q4_K_M, text-only)", "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", 4_920_739_232),
+
+		// Kelas kecil/cepat
+		makeTextModel("deepseek-r1-distill-qwen-1.5b", "DeepSeek-R1-Distill-Qwen-1.5B (Q4_K_M, text-only)", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF", "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf", 1_117_320_800),
+	}
 }
 
 func ensureBuiltins(cat Catalog) Catalog {

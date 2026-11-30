@@ -99,6 +99,21 @@ func TestBuiltinDeepSeekModelsInCatalogAndFindByID(t *testing.T) {
 		"deepseek-r1-distill-qwen-7b-heretic",
 		"deepseek-r1-distill-qwen-14b-heretic",
 		"deepseek-r1-distill-qwen-14b-abliterated",
+		"qwen2.5-14b-instruct-abliterated",
+		"qwen2.5-14b-instruct",
+		"qwen2.5-coder-14b-instruct-abliterated",
+		"qwen2.5-coder-14b-instruct",
+		"qwen3-14b-abliterated",
+		"qwen3-14b",
+		"phi-4-14b",
+		"deepseek-r1-distill-llama-8b-heretic",
+		"deepseek-r1-distill-llama-8b",
+		"qwen2.5-7b-instruct-abliterated",
+		"qwen2.5-7b-instruct",
+		"mistral-7b-instruct-v0.3",
+		"gemma-2-9b-it",
+		"llama-3.1-8b-instruct",
+		"deepseek-r1-distill-qwen-1.5b",
 	}
 	for _, id := range wantIDs {
 		opt, ok := mgr.FindByID(context.Background(), id)
