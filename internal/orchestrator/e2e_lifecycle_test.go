@@ -209,11 +209,22 @@ func TestE2E_RestartAdoptTunnelSweepAndSwitchModel(t *testing.T) {
 	orch := orchestrator.New(cfg, store, cli, sup, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
 
 	// 1. Start tunnel + orchestrator (simulates router restart).
-	go sup.Run(ctx)
-	go orch.Run(ctx)
+	go func() {
+		defer wg.Done()
+		sup.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		orch.Run(ctx)
+	}()
 
 	// Wait until endpoint responds 200, stale switching flag is cleared, and orphans are swept.
 	deadline := time.Now().Add(15 * time.Second)
