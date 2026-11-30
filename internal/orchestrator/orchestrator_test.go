@@ -410,7 +410,9 @@ func TestOrchestrator_SweepOrphans(t *testing.T) {
 
 	want := map[string]bool{
 		"shift1:gpu-t4-orphan1": true,
+		"shift1:cpu-user-nb":    true,
 		"shift2:gpu-t4-stale2":  true,
+		"shift2:cpu-nb2":        true,
 	}
 	if len(backend.stoppedEndpoints) != len(want) {
 		t.Fatalf("stoppedEndpoints = %v, want %v", backend.stoppedEndpoints, want)

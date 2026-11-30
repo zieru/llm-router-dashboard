@@ -221,11 +221,8 @@ func (c *Client) ProvisionT4(ctx context.Context, acc vault.Account, sessionName
 					return s, nil
 				}
 			}
-			// Otherwise stop existing GPU/T4 sessions (never CPU) to free a slot, then retry once.
+			// Otherwise stop existing sessions (both GPU and CPU) by endpoint to free a slot, then retry once.
 			for _, s := range sessions {
-				if !IsGPUSession(s) {
-					continue
-				}
 				if s.Endpoint != "" {
 					if _, _, stopErr := c.runner.Run(ctx, env, "", c.bin, "stop", "--endpoint", s.Endpoint); stopErr == nil {
 						continue

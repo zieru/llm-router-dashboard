@@ -668,9 +668,8 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 	return nil
 }
 
-// sweepOrphans unassigns orphaned/stale T4/GPU sessions (by endpoint ID) across
-// active and inactive vault accounts while preserving:
-//   - any CPU/TPU sessions (user's interactive UI notebooks)
+// sweepOrphans unassigns orphaned/stale T4/GPU and CPU sessions (by endpoint ID)
+// across active and inactive vault accounts while preserving:
 //   - the currently active session on the current shift account
 //   - any active or ready pre-provision session for the next shift
 func (o *Orchestrator) sweepOrphans(ctx context.Context) {
@@ -707,7 +706,7 @@ func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 		}
 
 		for _, s := range sessions {
-			if !colab.IsGPUSession(s) || s.Endpoint == "" {
+			if s.Endpoint == "" {
 				continue
 			}
 			if acc.Name == st.CurrentAccountName {
@@ -719,8 +718,8 @@ func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 				}
 			}
 
-			o.logger.Printf("[orchestrator] orphan sweep: unassigning GPU session endpoint=%s (name=%s) on account %s",
-				s.Endpoint, s.Name, acc.Name)
+			o.logger.Printf("[orchestrator] orphan sweep: unassigning session endpoint=%s (name=%s, hw=%s) on account %s",
+				s.Endpoint, s.Name, s.Hardware, acc.Name)
 			if stopErr := o.backend.StopEndpoint(ctx, acc, s.Endpoint); stopErr != nil {
 				o.logger.Printf("[orchestrator] orphan sweep failed for endpoint=%s on %s: %v",
 					s.Endpoint, acc.Name, stopErr)

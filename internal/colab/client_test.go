@@ -215,9 +215,8 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected retry after stop to succeed, got %v", err)
 	}
-	wantStop := []string{"stop", "--endpoint", "gpu-t4-s-old"}
-	if len(stopArgs) != 1 || !reflect.DeepEqual(stopArgs[0], wantStop) || newAttempts != 2 {
-		t.Fatalf("expected 1 GPU stop=%v and newAttempts=2, got stopArgs=%v newAttempts=%d", wantStop, stopArgs, newAttempts)
+	if len(stopArgs) != 2 || newAttempts != 2 {
+		t.Fatalf("expected 2 endpoint stops (cpu + gpu) and newAttempts=2, got stopArgs=%v newAttempts=%d", stopArgs, newAttempts)
 	}
 	if info.Name != "colab_router_engine" {
 		t.Fatalf("unexpected session info: %+v", info)
