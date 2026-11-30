@@ -49,7 +49,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.ColabRuntimeDir)
+	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.KeyringPython)
 
 	switch subcmd {
 	case "orchestrator":

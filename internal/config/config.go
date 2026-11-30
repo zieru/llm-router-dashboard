@@ -19,6 +19,7 @@ type Config struct {
 	SessionName            string
 	ColabCLIBin            string
 	ColabRuntimeDir        string
+	KeyringPython          string
 	TunnelLocalPort        int
 	RemoteGatewayPort      int
 	ControlAPIAddr         string
@@ -48,6 +49,7 @@ func Load(envPath string) (*Config, error) {
 		SessionName:           getEnv("SESSION_NAME", "colab_router_engine"),
 		ColabCLIBin:           getEnv("COLAB_CLI_BIN", "colab"),
 		ColabRuntimeDir:       getEnv("COLAB_RUNTIME_DIR", ".colab-accounts"),
+		KeyringPython:         getEnv("KEYRING_PYTHON", "/home/zieru/colab-router/.venv/bin/python"),
 		TunnelLocalPort:       getEnvInt("TUNNEL_LOCAL_PORT", 18000),
 		RemoteGatewayPort:     getEnvInt("REMOTE_GATEWAY_PORT", 8000),
 		ControlAPIAddr:        getEnv("CONTROL_API_ADDR", "127.0.0.1:18081"),

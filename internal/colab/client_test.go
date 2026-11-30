@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 type fakeCall struct {
 	name string
 	args []string
+	env  []string
 }
 
 type fakeRunner struct {
@@ -22,8 +24,8 @@ type fakeRunner struct {
 	fn    func(ctx context.Context, call fakeCall) (string, string, error)
 }
 
-func (f *fakeRunner) Run(ctx context.Context, _ []string, _ string, name string, args ...string) (string, string, error) {
-	c := fakeCall{name: name, args: args}
+func (f *fakeRunner) Run(ctx context.Context, env []string, _ string, name string, args ...string) (string, string, error) {
+	c := fakeCall{name: name, args: args, env: env}
 	f.calls = append(f.calls, c)
 	return f.fn(ctx, c)
 }
@@ -43,25 +45,91 @@ func makeTestAccount(t *testing.T) vault.Account {
 	}
 }
 
+func TestAccountEnv_DeploysToRealHomeAndClearsKeyringFirst(t *testing.T) {
+	realHome := t.TempDir()
+	t.Setenv("HOME", realHome)
+	acc := makeTestAccount(t)
+
+	var callOrder []string
+	runner := &fakeRunner{
+		fn: func(_ context.Context, c fakeCall) (string, string, error) {
+			callOrder = append(callOrder, c.name)
+			// Verify token.json has NOT been written yet when keyring is being cleared.
+			dst := filepath.Join(realHome, ".config", "colab-cli", "token.json")
+			if _, err := os.Stat(dst); err == nil {
+				t.Fatalf("expected keyring clear to happen BEFORE copying token.json")
+			}
+			return "", "", nil
+		},
+	}
+
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
+	env, err := client.AccountEnv(acc)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(callOrder) != 1 || callOrder[0] != "/opt/venv/bin/python" {
+		t.Fatalf("expected keyring python call, got %v", callOrder)
+	}
+	if len(runner.calls[0].args) < 2 || runner.calls[0].args[0] != "-c" ||
+		!strings.Contains(runner.calls[0].args[1], "delete_password('google-colab-cli', 'oauth_token')") {
+		t.Fatalf("unexpected keyring clear script args: %v", runner.calls[0].args)
+	}
+
+	dst := filepath.Join(realHome, ".config", "colab-cli", "token.json")
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("expected token.json at %s: %v", dst, err)
+	}
+	if string(data) != `{"access_token":"test"}` {
+		t.Fatalf("unexpected token contents: %q", string(data))
+	}
+
+	var hasRealHome, hasColabTokenFile bool
+	for _, e := range env {
+		if e == "HOME="+realHome {
+			hasRealHome = true
+		}
+		if strings.HasPrefix(e, "COLAB_TOKEN_FILE=") {
+			hasColabTokenFile = true
+		}
+	}
+	if !hasRealHome {
+		t.Fatalf("expected real HOME=%s in env", realHome)
+	}
+	if hasColabTokenFile {
+		t.Fatalf("COLAB_TOKEN_FILE must not be set in env")
+	}
+}
+
 func TestProvisionT4_CommandFlags(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	runner := &fakeRunner{
 		fn: func(_ context.Context, c fakeCall) (string, string, error) {
-			if len(c.args) > 0 && c.args[0] == "sessions" {
+			if c.name == "colab" && len(c.args) > 0 && c.args[0] == "sessions" {
 				return "[colab_router_engine] gpu-t4-s-euw4b0-2tj7oqpm0fbp6 | Hardware: T4 | Shape: Standard | Variant: GPU\n", "", nil
 			}
 			return "created", "", nil
 		},
 	}
-	client := NewClientWithRunner("colab", t.TempDir(), runner)
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 
 	info, err := client.ProvisionT4(context.Background(), acc, "colab_router_engine", 5*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	wantNew := []string{"new", "--session", "colab_router_engine", "--gpu", "T4"}
-	if !reflect.DeepEqual(runner.calls[0].args, wantNew) {
-		t.Fatalf("colab new args = %v, want %v", runner.calls[0].args, wantNew)
+	var gotNew []string
+	for _, c := range runner.calls {
+		if c.name == "colab" && len(c.args) > 0 && c.args[0] == "new" {
+			gotNew = c.args
+			break
+		}
+	}
+	if !reflect.DeepEqual(gotNew, wantNew) {
+		t.Fatalf("colab new args = %v, want %v", gotNew, wantNew)
 	}
 	if info.Name != "colab_router_engine" || info.Hardware != "T4" || info.Shape != "Standard" || info.Variant != "GPU" || info.Endpoint != "gpu-t4-s-euw4b0-2tj7oqpm0fbp6" {
 		t.Fatalf("unexpected parsed SessionInfo: %+v", info)
@@ -69,13 +137,17 @@ func TestProvisionT4_CommandFlags(t *testing.T) {
 }
 
 func TestProvisionT4_ServiceUnavailable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	runner := &fakeRunner{
-		fn: func(_ context.Context, _ fakeCall) (string, string, error) {
-			return "", "Error: 503 Service Unavailable - no free T4 GPU available", errors.New("exit 1")
+		fn: func(_ context.Context, c fakeCall) (string, string, error) {
+			if c.name == "colab" {
+				return "", "Error: 503 Service Unavailable - no free T4 GPU available", errors.New("exit 1")
+			}
+			return "", "", nil
 		},
 	}
-	client := NewClientWithRunner("colab", t.TempDir(), runner)
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 
 	_, err := client.ProvisionT4(context.Background(), acc, "colab_router_engine", 5*time.Second)
 	if !errors.Is(err, ErrServiceUnavailable) {
@@ -84,19 +156,20 @@ func TestProvisionT4_ServiceUnavailable(t *testing.T) {
 }
 
 func TestProvisionT4_TimeoutAdoptsOrphanedSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	runner := &fakeRunner{
 		fn: func(_ context.Context, c fakeCall) (string, string, error) {
-			if len(c.args) > 0 && c.args[0] == "new" {
+			if c.name == "colab" && len(c.args) > 0 && c.args[0] == "new" {
 				return "", "request timed out", context.DeadlineExceeded
 			}
-			if len(c.args) > 0 && c.args[0] == "sessions" {
+			if c.name == "colab" && len(c.args) > 0 && c.args[0] == "sessions" {
 				return "[colab_router_engine] gpu-t4-s-euw4b0-2tj7oqpm0fbp6 | Hardware: T4 | Shape: Standard | Variant: GPU\n", "", nil
 			}
 			return "", "", nil
 		},
 	}
-	client := NewClientWithRunner("colab", t.TempDir(), runner)
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 
 	info, err := client.ProvisionT4(context.Background(), acc, "colab_router_engine", 5*time.Second)
 	if err != nil {
@@ -108,11 +181,15 @@ func TestProvisionT4_TimeoutAdoptsOrphanedSession(t *testing.T) {
 }
 
 func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	newAttempts := 0
 	var stopArgs []string
 	runner := &fakeRunner{
 		fn: func(_ context.Context, c fakeCall) (string, string, error) {
+			if c.name != "colab" {
+				return "", "", nil
+			}
 			switch c.args[0] {
 			case "new":
 				newAttempts++
@@ -132,7 +209,7 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 			return "", "", nil
 		},
 	}
-	client := NewClientWithRunner("colab", t.TempDir(), runner)
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 
 	info, err := client.ProvisionT4(context.Background(), acc, "colab_router_engine", 5*time.Second)
 	if err != nil {
@@ -148,25 +225,32 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 }
 
 func TestReleaseSession_UsesStopWithSessionFlag(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	runner := &fakeRunner{
 		fn: func(_ context.Context, _ fakeCall) (string, string, error) {
 			return "stopped", "", nil
 		},
 	}
-	client := NewClientWithRunner("colab", t.TempDir(), runner)
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
 
 	if err := client.ReleaseSession(context.Background(), acc, "colab_router_engine"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	want := []string{"stop", "--session", "colab_router_engine"}
-	if len(runner.calls) != 1 || !reflect.DeepEqual(runner.calls[0].args, want) {
-		t.Fatalf("ReleaseSession args = %v, want %v", runner.calls[0].args, want)
+	var got []string
+	for _, c := range runner.calls {
+		if c.name == "colab" {
+			got = c.args
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReleaseSession args = %v, want %v", got, want)
 	}
 }
 
 func TestProxyCommand(t *testing.T) {
-	c := NewClient("colab", t.TempDir())
+	c := NewClient("colab", "")
 	got := c.ProxyCommand("colab_router_engine")
 	want := "colab ssh --proxy-mode -s colab_router_engine --identity /home/zieru/.ssh/id_ed25519 --colab-internal-mode proxy"
 	if got != want {

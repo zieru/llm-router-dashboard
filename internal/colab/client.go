@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zieru/llm-router-dashboard/internal/payload"
@@ -53,82 +54,87 @@ func (execRunner) Run(ctx context.Context, env []string, dir string, name string
 	return outBuf.String(), errBuf.String(), err
 }
 
+const defaultKeyringPython = "/home/zieru/colab-router/.venv/bin/python"
+
 // Client wraps google-colab-cli (`colab`) and SSH/SCP operations for a specific vault account.
 type Client struct {
-	bin        string
-	runtimeDir string
-	runner     Runner
+	bin           string
+	keyringPython string
+	runner        Runner
+	deployMu      sync.Mutex
 }
 
 // NewClient creates a Colab CLI client.
-func NewClient(bin, runtimeDir string) *Client {
+func NewClient(bin, keyringPython string) *Client {
 	if bin == "" {
 		bin = "colab"
 	}
-	if runtimeDir == "" {
-		runtimeDir = ".colab-accounts"
+	if keyringPython == "" {
+		keyringPython = defaultKeyringPython
 	}
 	return &Client{
-		bin:        bin,
-		runtimeDir: runtimeDir,
-		runner:     execRunner{},
+		bin:           bin,
+		keyringPython: keyringPython,
+		runner:        execRunner{},
 	}
 }
 
 // NewClientWithRunner creates a Client with a custom command runner (for tests).
-func NewClientWithRunner(bin, runtimeDir string, runner Runner) *Client {
-	c := NewClient(bin, runtimeDir)
+func NewClientWithRunner(bin, keyringPython string, runner Runner) *Client {
+	c := NewClient(bin, keyringPython)
 	c.runner = runner
 	return c
 }
 
-// AccountEnv prepares an isolated HOME / XDG_CONFIG_HOME for the given account
-// with its token.json (mode 0600) so multiple accounts never collide.
-func (c *Client) AccountEnv(acc vault.Account) ([]string, error) {
-	accHome := filepath.Join(c.runtimeDir, acc.Name)
-	configDir := filepath.Join(accHome, ".config", "colab")
+// DeployToken clears the OS keyring entry for google-colab-cli and copies the
+// account's vault token.json into ~/.config/colab-cli/token.json under the real HOME.
+func (c *Client) DeployToken(ctx context.Context, acc vault.Account) error {
+	c.deployMu.Lock()
+	defer c.deployMu.Unlock()
+
+	clearCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	pyScript := "import keyring\ntry:\n    keyring.delete_password('google-colab-cli', 'oauth_token')\nexcept keyring.errors.PasswordDeleteError:\n    pass\n"
+	if stdout, stderr, err := c.runner.Run(clearCtx, os.Environ(), "", c.keyringPython, "-c", pyScript); err != nil {
+		return fmt.Errorf("clear keyring oauth_token failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+
+	if acc.TokenPath == "" {
+		return nil
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.Getenv("HOME")
+	}
+	if home == "" {
+		return errors.New("cannot determine real HOME directory")
+	}
+
+	configDir := filepath.Join(home, ".config", "colab-cli")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create colab config dir: %w", err)
+		return fmt.Errorf("create colab-cli config dir %q: %w", configDir, err)
 	}
 
-	if acc.TokenPath != "" {
-		data, err := os.ReadFile(acc.TokenPath)
-		if err != nil {
-			return nil, fmt.Errorf("read account token %q: %w", acc.TokenPath, err)
-		}
-		dst := filepath.Join(configDir, "token.json")
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
-			return nil, fmt.Errorf("write isolated token %q: %w", dst, err)
-		}
-	}
-
-	absHome, err := filepath.Abs(accHome)
+	data, err := os.ReadFile(acc.TokenPath)
 	if err != nil {
-		absHome = accHome
+		return fmt.Errorf("read account token %q: %w", acc.TokenPath, err)
 	}
+	dst := filepath.Join(configDir, "token.json")
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		return fmt.Errorf("write colab-cli token %q: %w", dst, err)
+	}
+	return nil
+}
 
-	env := os.Environ()
-	filtered := make([]string, 0, len(env)+4)
-	for _, e := range env {
-		if strings.HasPrefix(e, "HOME=") ||
-			strings.HasPrefix(e, "XDG_CONFIG_HOME=") ||
-			strings.HasPrefix(e, "COLAB_TOKEN_FILE=") {
-			continue
-		}
-		filtered = append(filtered, e)
+// AccountEnv deploys the account's token into the real user keyring/config
+// and returns the real process environment (without isolating HOME or XDG_CONFIG_HOME).
+func (c *Client) AccountEnv(acc vault.Account) ([]string, error) {
+	if err := c.DeployToken(context.Background(), acc); err != nil {
+		return nil, err
 	}
-	filtered = append(filtered,
-		"HOME="+absHome,
-		"XDG_CONFIG_HOME="+filepath.Join(absHome, ".config"),
-	)
-	if acc.TokenPath != "" {
-		if absTok, err := filepath.Abs(acc.TokenPath); err == nil {
-			filtered = append(filtered, "COLAB_TOKEN_FILE="+absTok)
-		} else {
-			filtered = append(filtered, "COLAB_TOKEN_FILE="+acc.TokenPath)
-		}
-	}
-	return filtered, nil
+	return os.Environ(), nil
 }
 
 // ProxyCommand returns the SSH ProxyCommand string using `colab ssh --proxy-mode`.
