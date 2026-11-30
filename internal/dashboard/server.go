@@ -142,6 +142,7 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	s.mux.HandleFunc("/api/models/favourite", s.proxyToControl)
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.proxyToControl)
 	s.mux.HandleFunc("/api/accounts/add", s.proxyToControl)
+	s.mux.HandleFunc("/favicon.ico", s.handleFavicon)
 	s.mux.Handle("/", fileServer)
 	return s
 }
@@ -240,6 +241,12 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(buildinfo.Current())
+}
+
+func (s *Server) handleFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b0f17"/><circle cx="32" cy="32" r="18" fill="none" stroke="#38bdf8" stroke-width="6"/><circle cx="32" cy="32" r="6" fill="#22c55e"/></svg>`))
 }
 
 func (s *Server) pruneGhostFavourites(cat models.Catalog) []string {

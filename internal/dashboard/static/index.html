@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab LLM Router Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f17'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%2338bdf8' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2322c55e'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -1080,7 +1081,6 @@
       document.getElementById("tokTodayIn").textContent = fmtNum(usage.today_in);
       document.getElementById("tokTodayOut").textContent = fmtNum(usage.today_out);
 
-      const hasKey = apiKeyInput.value.trim() !== "";
       const emailHead = document.getElementById("emailColHead");
       if (emailHead) {
         emailHead.style.display = hasKey ? "" : "none";

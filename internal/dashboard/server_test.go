@@ -203,5 +203,12 @@ func TestDashboard_VersionEndpoint(t *testing.T) {
 	if info.Commit != "unknown" || info.BuildTime != "unknown" || info.BuildTimeWIB != "unknown" {
 		t.Fatalf("expected unknown defaults when built without ldflags, got %+v", info)
 	}
+
+	// Verify /favicon.ico does not 404
+	favRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(favRec, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
+	if favRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /favicon.ico, got %d", favRec.Code)
+	}
 }
 

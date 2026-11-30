@@ -22,6 +22,17 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check dashboard JS syntax
+        run: |
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("internal/dashboard/static/index.html", "utf8");
+            const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+            if (scripts.length === 0) throw new Error("no inline script found");
+            scripts.forEach((m, i) => fs.writeFileSync(`/tmp/dashboard_script_${i}.js`, m[1]));
+          '
+          for f in /tmp/dashboard_script_*.js; do node --check "$f"; done
+
       - name: Vet and test
         run: |
           go vet ./...
