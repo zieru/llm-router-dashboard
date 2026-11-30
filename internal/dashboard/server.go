@@ -7,10 +7,12 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/vault"
 )
@@ -52,10 +54,27 @@ type AccountView struct {
 	LastError    string    `json:"last_error,omitempty"`
 }
 
+// DailyUsage holds token counts for a single UTC day.
+type DailyUsage struct {
+	In  int64 `json:"in"`
+	Out int64 `json:"out"`
+}
+
+// UsageStatus holds accumulated input/output token counts from the Colab gateway.
+type UsageStatus struct {
+	Available bool                  `json:"available"`
+	TotalIn   int64                 `json:"total_in"`
+	TotalOut  int64                 `json:"total_out"`
+	TodayIn   int64                 `json:"today_in"`
+	TodayOut  int64                 `json:"today_out"`
+	Daily     map[string]DailyUsage `json:"daily,omitempty"`
+}
+
 // DashboardPayload is returned by GET /api/status.
 type DashboardPayload struct {
 	Gateway          GatewayStatus `json:"gateway"`
 	GPU              GPUStatus     `json:"gpu"`
+	Usage            UsageStatus   `json:"usage"`
 	State            state.State   `json:"state"`
 	Accounts         []AccountView `json:"accounts"`
 	ShiftElapsed     string        `json:"shift_elapsed"`
@@ -67,11 +86,12 @@ type DashboardPayload struct {
 
 // Server serves the web dashboard and status API.
 type Server struct {
-	cfg     *config.Config
-	store   *state.Store
-	logger  *log.Logger
-	httpCli *http.Client
-	mux     *http.ServeMux
+	cfg      *config.Config
+	store    *state.Store
+	modelMgr *models.Manager
+	logger   *log.Logger
+	httpCli  *http.Client
+	mux      *http.ServeMux
 }
 
 // NewServer creates a dashboard HTTP server.
@@ -79,12 +99,17 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	if logger == nil {
 		logger = log.Default()
 	}
+	cachePath := "models_cache.json"
+	if cfg.StateFile != "" {
+		cachePath = filepath.Join(filepath.Dir(cfg.StateFile), "models_cache.json")
+	}
 	s := &Server{
-		cfg:     cfg,
-		store:   store,
-		logger:  logger,
-		httpCli: &http.Client{Timeout: 4 * time.Second},
-		mux:     http.NewServeMux(),
+		cfg:      cfg,
+		store:    store,
+		modelMgr: models.NewManager(cachePath),
+		logger:   logger,
+		httpCli:  &http.Client{Timeout: 4 * time.Second},
+		mux:      http.NewServeMux(),
 	}
 
 	sub, _ := fs.Sub(staticFS, "static")
@@ -93,6 +118,11 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	s.mux.HandleFunc("/api/status", s.handleStatus)
 	s.mux.HandleFunc("/api/trigger", s.proxyToControl)
 	s.mux.HandleFunc("/api/shift", s.proxyToControl)
+	s.mux.HandleFunc("/api/models/catalog", s.handleModelsCatalog)
+	s.mux.HandleFunc("/api/models/refresh", s.handleModelsRefresh)
+	s.mux.HandleFunc("/api/models/switch", s.proxyToControl)
+	s.mux.HandleFunc("/api/accounts/oauth-url", s.proxyToControl)
+	s.mux.HandleFunc("/api/accounts/add", s.proxyToControl)
 	s.mux.Handle("/", fileServer)
 	return s
 }
@@ -142,7 +172,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gw := s.probeGateway()
+	if st.ActiveModel != "" {
+		gw.ActiveModel = st.ActiveModel
+	}
 	gpu := s.probeGPU()
+	usage := s.probeUsage(now)
 
 	// If public gateway responds online and orchestrator is in stage 3, reflect online in payload.
 	if gw.Online && st.Stage == state.StageLoadingVRAMTunnel {
@@ -155,6 +189,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	payload := DashboardPayload{
 		Gateway:          gw,
 		GPU:              gpu,
+		Usage:            usage,
 		State:            st,
 		Accounts:         accountViews,
 		ShiftElapsed:     elapsedStr,
@@ -166,6 +201,82 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) handleModelsCatalog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cat, err := s.modelMgr.GetCatalog(r.Context(), false)
+	w.Header().Set("Content-Type", "application/json")
+	resp := map[string]any{
+		"fetched_at": cat.FetchedAt,
+		"models":     cat.Models,
+	}
+	if err != nil {
+		resp["warning"] = err.Error()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cat, err := s.modelMgr.GetCatalog(r.Context(), true)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil && len(cat.Models) == 0 {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	resp := map[string]any{
+		"ok":         true,
+		"fetched_at": cat.FetchedAt,
+		"models":     cat.Models,
+	}
+	if err != nil {
+		resp["warning"] = err.Error()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) probeUsage(now time.Time) UsageStatus {
+	u := UsageStatus{Daily: map[string]DailyUsage{}}
+	req, err := http.NewRequest(http.MethodGet, s.cfg.LocalTunnelBaseURL()+"/usage", nil)
+	if err != nil {
+		return u
+	}
+	resp, err := s.httpCli.Do(req)
+	if err != nil {
+		return u
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return u
+	}
+	var parsed struct {
+		TotalIn  int64                 `json:"total_in"`
+		TotalOut int64                 `json:"total_out"`
+		Daily    map[string]DailyUsage `json:"daily"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return u
+	}
+	u.Available = true
+	u.TotalIn = parsed.TotalIn
+	u.TotalOut = parsed.TotalOut
+	if parsed.Daily != nil {
+		u.Daily = parsed.Daily
+	}
+	todayKey := now.Format("2006-01-02")
+	if d, ok := u.Daily[todayKey]; ok {
+		u.TodayIn = d.In
+		u.TodayOut = d.Out
+	}
+	return u
 }
 
 func (s *Server) probeGateway() GatewayStatus {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/zieru/llm-router-dashboard/internal/colab"
 	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/vault"
 )
@@ -20,6 +21,7 @@ type ColabBackend interface {
 	ProvisionT4(ctx context.Context, acc vault.Account, sessionName string, timeout time.Duration) (colab.SessionInfo, error)
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
+	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
 }
 
 // TunnelNotifier is called when the active session/account changes so the tunnel restarts.
@@ -489,4 +491,68 @@ func findAccountByName(accounts []vault.Account, name string) (vault.Account, bo
 		}
 	}
 	return vault.Account{}, false
+}
+
+// SwitchModel downloads and loads a new GGUF model on the active Colab session,
+// unloading the previous model from VRAM first and marking state as "switching".
+func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) error {
+	st := o.store.Snapshot()
+	if st.SessionName == "" || st.CurrentAccountName == "" || st.Stage < state.StageLoadingVRAMTunnel {
+		return errors.New("no active Colab session ready for model switch")
+	}
+
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	if err != nil {
+		return err
+	}
+	acc, ok := findAccountByName(accounts, st.CurrentAccountName)
+	if !ok {
+		return fmt.Errorf("active account %q not found in vault", st.CurrentAccountName)
+	}
+
+	oldModel := st.ActiveModel
+	if oldModel == "" {
+		oldModel = o.cfg.ModelName
+	}
+	targetModel := o.cfg.ModelName // Keep gateway alias consistent for 9router
+
+	o.logger.Printf("[orchestrator] switching model to %s (%s)", opt.Name, opt.Repo)
+	_ = o.store.Update(func(s *state.State) {
+		s.Switching = true
+		s.Status = "switching"
+		s.StageDetail = fmt.Sprintf("Switching model to %s (downloading & loading VRAM)...", opt.Name)
+	})
+
+	err = o.backend.SwitchModel(
+		ctx,
+		acc,
+		st.SessionName,
+		o.cfg.SSHKeyPath,
+		oldModel,
+		targetModel,
+		opt.GGUFURL,
+		opt.GGUFFile,
+		opt.MMProjURL,
+		opt.MMProjFile,
+		o.cfg.SetupTimeout,
+	)
+	if err != nil {
+		o.logger.Printf("[orchestrator] model switch failed: %v", err)
+		_ = o.store.Update(func(s *state.State) {
+			s.Switching = false
+			s.Status = "online"
+			s.StageDetail = fmt.Sprintf("Model switch failed: %v", err)
+		})
+		return err
+	}
+
+	_ = o.store.Update(func(s *state.State) {
+		s.Switching = false
+		s.Status = "online"
+		s.ActiveModel = targetModel
+		s.ActiveModelSource = opt.Name
+		s.StageDetail = fmt.Sprintf("Model switched to %s", opt.Name)
+	})
+	o.logger.Printf("[orchestrator] model switched to %s (alias %s)", opt.Name, targetModel)
+	return nil
 }

@@ -14,18 +14,35 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zieru/llm-router-dashboard/internal/accounts"
 	"github.com/zieru/llm-router-dashboard/internal/colab"
 	"github.com/zieru/llm-router-dashboard/internal/config"
 	"github.com/zieru/llm-router-dashboard/internal/control"
 	"github.com/zieru/llm-router-dashboard/internal/dashboard"
+	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/orchestrator"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/tunnel"
+	"github.com/zieru/llm-router-dashboard/internal/updater"
+	"path/filepath"
 )
 
 func main() {
 	envFile := flag.String("env", ".env", "Path to .env file")
+	doUpdate := flag.Bool("update", false, "Check GitHub Releases for a newer linux/amd64 binary, verify checksum, update, and restart service")
 	flag.Parse()
+
+	if *doUpdate {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		_, msg, err := updater.New().Run(ctx, "")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "update failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(msg)
+		return
+	}
 
 	subcmd := "all"
 	if flag.NArg() > 0 {
@@ -50,11 +67,19 @@ func main() {
 	defer stop()
 
 	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.KeyringPython)
+	cachePath := "models_cache.json"
+	if cfg.StateFile != "" {
+		cachePath = filepath.Join(filepath.Dir(cfg.StateFile), "models_cache.json")
+	}
+	modelMgr := models.NewManager(cachePath)
+	accountMgr := accounts.NewManager(cfg.VaultDir, cfg.KeyringPython)
 
 	switch subcmd {
 	case "orchestrator":
 		orch := orchestrator.New(cfg, store, colabCli, nil, logger)
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
+		ctrlSrv.SetModelManager(modelMgr)
+		ctrlSrv.SetAccountManager(accountMgr)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -79,6 +104,8 @@ func main() {
 		sup := tunnel.NewSupervisor(cfg, store, colabCli, logger)
 		orch := orchestrator.New(cfg, store, colabCli, sup, logger)
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
+		ctrlSrv.SetModelManager(modelMgr)
+		ctrlSrv.SetAccountManager(accountMgr)
 		dashSrv := dashboard.NewServer(cfg, store, logger)
 
 		var wg sync.WaitGroup

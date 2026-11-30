@@ -58,7 +58,7 @@ func Load(envPath string) (*Config, error) {
 		DashboardAddr:         getEnv("DASHBOARD_ADDR", "127.0.0.1:18080"),
 		PublicEndpointURL:     strings.TrimRight(getEnv("PUBLIC_ENDPOINT_URL", "https://llm.tsel.my.id/v1"), "/"),
 		APIKey:                getEnv("GDQ_API_KEY", ""),
-		ModelName:             getEnv("MODEL_NAME", "qwen3-vl-8b-heretic"),
+		ModelName:             getEnv("MODEL_NAME", "qwen3-vl-8b-uncensored"),
 		ProbeInterval:         time.Duration(getEnvInt("TUNNEL_PROBE_INTERVAL_SEC", 60)) * time.Second,
 		ProbeFailureThreshold: getEnvInt("TUNNEL_PROBE_FAILURE_THRESHOLD", 3),
 		ProvisionTimeout:      time.Duration(getEnvInt("PROVISION_TIMEOUT_SEC", 180)) * time.Second,

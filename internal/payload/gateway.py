@@ -5,20 +5,91 @@ Listens on 127.0.0.1:8000 (IPv4) and exposes:
   - GET  /v1/models
   - POST /v1/chat/completions (forwards tools, tool_choice, response_format, stream)
   - GET  /ps (GPU type, VRAM usage, model in VRAM, engine, context)
+  - GET  /usage (accumulated input/output token counts, overall and per day)
 """
 
+import datetime
 import json
 import os
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-MODEL_NAME = os.environ.get("MODEL_NAME", "qwen3-vl-8b-heretic")
+DEFAULT_MODEL_NAME = os.environ.get("MODEL_NAME", "qwen3-vl-8b-uncensored")
+ACTIVE_MODEL_FILE = os.environ.get("ACTIVE_MODEL_FILE", "/root/.colab-router/active_model")
+USAGE_FILE = os.environ.get("USAGE_FILE", "/root/.colab-router/usage.json")
 CONTEXT_LEN = int(os.environ.get("MODEL_CONTEXT", "32768"))
 LISTEN_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("GATEWAY_PORT", "8000"))
+
+_usage_lock = threading.Lock()
+
+
+def get_active_model():
+    try:
+        with open(ACTIVE_MODEL_FILE, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return DEFAULT_MODEL_NAME
+
+
+def _load_usage_unlocked():
+    try:
+        with open(USAGE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("total_in", 0)
+                data.setdefault("total_out", 0)
+                data.setdefault("daily", {})
+                return data
+    except Exception:
+        pass
+    return {"total_in": 0, "total_out": 0, "daily": {}}
+
+
+def record_usage(tokens_in, tokens_out):
+    if tokens_in <= 0 and tokens_out <= 0:
+        return
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    with _usage_lock:
+        data = _load_usage_unlocked()
+        data["total_in"] = int(data.get("total_in", 0)) + int(tokens_in)
+        data["total_out"] = int(data.get("total_out", 0)) + int(tokens_out)
+        daily = data.setdefault("daily", {})
+        day_entry = daily.setdefault(today, {"in": 0, "out": 0})
+        day_entry["in"] = int(day_entry.get("in", 0)) + int(tokens_in)
+        day_entry["out"] = int(day_entry.get("out", 0)) + int(tokens_out)
+        data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        os.makedirs(os.path.dirname(USAGE_FILE) or ".", exist_ok=True)
+        tmp = USAGE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, USAGE_FILE)
+
+
+def get_usage():
+    with _usage_lock:
+        return _load_usage_unlocked()
+
+
+def extract_token_counts(obj):
+    if not isinstance(obj, dict):
+        return 0, 0
+    # Native Ollama fields (prompt_eval_count / eval_count)
+    in_tok = int(obj.get("prompt_eval_count") or 0)
+    out_tok = int(obj.get("eval_count") or 0)
+    # OpenAI-compatible usage object
+    usage = obj.get("usage")
+    if isinstance(usage, dict):
+        in_tok = max(in_tok, int(usage.get("prompt_tokens") or usage.get("prompt_eval_count") or 0))
+        out_tok = max(out_tok, int(usage.get("completion_tokens") or usage.get("eval_count") or 0))
+    return in_tok, out_tok
 
 
 def query_nvidia_smi():
@@ -87,8 +158,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._handle_models()
         elif path in ("/ps", "/v1/ps"):
             self._handle_ps()
+        elif path in ("/usage", "/v1/usage"):
+            self._send_json(200, get_usage())
         elif path in ("/health", "/"):
-            self._send_json(200, {"status": "ok", "model": MODEL_NAME})
+            self._send_json(200, {"status": "ok", "model": get_active_model()})
         else:
             self._send_json(404, {"error": {"message": "not found"}})
 
@@ -146,15 +219,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
 
         if not req_json.get("model"):
-            req_json["model"] = MODEL_NAME
+            req_json["model"] = get_active_model()
 
-        # Ensure context length is respected via options if not explicitly overridden.
         options = req_json.setdefault("options", {})
         options.setdefault("num_ctx", CONTEXT_LEN)
 
-        # Explicitly preserve tools, tool_choice, and response_format (JSON mode)
-        # when forwarding to Ollama's OpenAI-compatible /v1/chat/completions endpoint.
         is_stream = bool(req_json.get("stream", False))
+        if is_stream:
+            stream_opts = req_json.setdefault("stream_options", {})
+            stream_opts.setdefault("include_usage", True)
+
         forward_body = json.dumps(req_json).encode("utf-8")
 
         req = urllib.request.Request(
@@ -171,14 +245,42 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
+
+                    in_tok = 0
+                    out_tok = 0
+                    buf = b""
                     while True:
                         chunk = resp.read(4096)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
                         self.wfile.flush()
+                        buf += chunk
+                        while b"\n" in buf:
+                            line_bytes, buf = buf.split(b"\n", 1)
+                            line = line_bytes.decode("utf-8", errors="replace").strip()
+                            if line.startswith("data:"):
+                                payload_str = line[5:].strip()
+                                if payload_str and payload_str != "[DONE]":
+                                    try:
+                                        evt = json.loads(payload_str)
+                                        ci, co = extract_token_counts(evt)
+                                        if ci > 0:
+                                            in_tok = ci
+                                        if co > 0:
+                                            out_tok = co
+                                    except Exception:
+                                        pass
+                    if in_tok > 0 or out_tok > 0:
+                        record_usage(in_tok, out_tok)
                 else:
                     data = resp.read()
+                    try:
+                        parsed = json.loads(data.decode("utf-8"))
+                        ci, co = extract_token_counts(parsed)
+                        record_usage(ci, co)
+                    except Exception:
+                        pass
                     self.send_response(resp.status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))

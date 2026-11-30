@@ -346,6 +346,63 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 	return nil
 }
 
+// SwitchModel downloads the selected GGUF (and optional mmproj) inside the running
+// Colab session, unloads the old model from VRAM, creates the new Ollama model
+// (with dual FROM lines for vision models), updates active_model, and loads it into VRAM.
+func (c *Client) SwitchModel(
+	ctx context.Context,
+	acc vault.Account,
+	sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string,
+	timeout time.Duration,
+) error {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return err
+	}
+	if sshKeyPath == "" {
+		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
+	}
+
+	proxyOpt := fmt.Sprintf("ProxyCommand=%s", c.ProxyCommand(sessionName))
+	sshArgs := []string{
+		"-i", sshKeyPath,
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "ConnectTimeout=20",
+		"-o", proxyOpt,
+		"root@colab-runtime",
+	}
+
+	// Build a safe remote bash script to download, unload old VRAM, create, and load new VRAM.
+	var sb strings.Builder
+	sb.WriteString("set -euo pipefail; ")
+	sb.WriteString("mkdir -p /root/.colab-router/models; ")
+	sb.WriteString(fmt.Sprintf("MODEL_PATH=%q; ", "/root/.colab-router/models/"+filepath.Base(ggufFile)))
+	sb.WriteString(fmt.Sprintf("curl -fL -C - --retry 5 --retry-delay 3 -o \"$MODEL_PATH\" %q; ", ggufURL))
+	if mmprojURL != "" && mmprojFile != "" {
+		sb.WriteString(fmt.Sprintf("MMPROJ_PATH=%q; ", "/root/.colab-router/models/"+filepath.Base(mmprojFile)))
+		sb.WriteString(fmt.Sprintf("curl -fL -C - --retry 5 --retry-delay 3 -o \"$MMPROJ_PATH\" %q; ", mmprojURL))
+		sb.WriteString("printf 'FROM %s\\nFROM %s\\nPARAMETER num_ctx 32768\\n' \"$MODEL_PATH\" \"$MMPROJ_PATH\" > /root/.colab-router/Modelfile.switch; ")
+	} else {
+		sb.WriteString("printf 'FROM %s\\nPARAMETER num_ctx 32768\\n' \"$MODEL_PATH\" > /root/.colab-router/Modelfile.switch; ")
+	}
+	if oldModel != "" {
+		sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"keep_alive\":0}' >/dev/null || true; ", oldModel))
+	}
+	sb.WriteString(fmt.Sprintf("ollama create %q -f /root/.colab-router/Modelfile.switch; ", targetModel))
+	sb.WriteString(fmt.Sprintf("printf '%%s' %q > /root/.colab-router/active_model; ", targetModel))
+	sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"\",\"keep_alive\":-1}' >/dev/null || true", targetModel))
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	sshArgs = append(sshArgs, sb.String())
+	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); err != nil {
+		return fmt.Errorf("remote switch model failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 func classifyCLIError(output string) error {
 	lower := strings.ToLower(output)
 	switch {

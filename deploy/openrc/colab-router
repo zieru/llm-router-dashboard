@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+
+name="colab-router"
+description="Google Colab LLM Router, Tunnel Supervisor, and Web Dashboard"
+
+: ${ROUTER_BIN:="/usr/local/bin/router"}
+: ${ROUTER_DIR:="/home/zieru/llm-router"}
+: ${ROUTER_USER:="zieru"}
+: ${ROUTER_ENV:="${ROUTER_DIR}/.env"}
+
+command="${ROUTER_BIN}"
+command_args="-env ${ROUTER_ENV} all"
+command_user="${ROUTER_USER}"
+command_background="yes"
+directory="${ROUTER_DIR}"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="${ROUTER_DIR}/orchestrator.log"
+error_log="${ROUTER_DIR}/orchestrator.log"
+
+depend() {
+    need net
+    after firewall
+}

@@ -42,6 +42,10 @@ func (f *fakeBackend) ReleaseSession(_ context.Context, acc vault.Account, sessi
 	return nil
 }
 
+func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _ string, _ time.Duration) error {
+	return nil
+}
+
 type fakeTunnel struct {
 	restarts int
 }

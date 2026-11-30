@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 )
 
@@ -26,6 +27,10 @@ func (m *mockController) TriggerClaim() bool {
 func (m *mockController) ManualShift(_ context.Context, accountIndex int) error {
 	m.shiftCalled++
 	m.shiftIdx = accountIndex
+	return nil
+}
+
+func (m *mockController) SwitchModel(_ context.Context, _ models.ModelOption) error {
 	return nil
 }
 

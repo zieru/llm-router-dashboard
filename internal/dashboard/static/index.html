@@ -49,15 +49,15 @@
       align-items: center;
       gap: 10px;
     }
-    input[type="password"] {
+    input[type="password"], input[type="text"], select {
       background: var(--card);
       border: 1px solid var(--border);
       color: var(--text);
       padding: 8px 12px;
       border-radius: 8px;
       font-size: 0.875rem;
-      width: 220px;
     }
+    input[type="password"] { width: 220px; }
     button {
       background: #1d4ed8;
       color: #fff;
@@ -81,6 +81,32 @@
       padding: 16px 18px;
       margin-bottom: 18px;
     }
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .panel-title {
+      margin: 0;
+      font-size: 0.95rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .switching-banner {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: var(--amber);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 16px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      display: none;
+    }
 
     /* 4-Stage Pipeline */
     .stages {
@@ -98,33 +124,12 @@
       background: #0e1420;
       opacity: 0.55;
     }
-    .stage.done {
-      opacity: 0.9;
-      border-color: rgba(34, 197, 94, 0.4);
-    }
-    .stage.active {
-      opacity: 1;
-      border-color: var(--accent);
-      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
-    }
-    .stage.online.active {
-      border-color: var(--green);
-      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.25);
-    }
-    .stage-title {
-      font-size: 0.85rem;
-      font-weight: 700;
-      margin-bottom: 4px;
-    }
-    .stage-desc {
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
-    .stage-meta {
-      margin-top: 8px;
-      font-size: 0.78rem;
-      color: var(--accent);
-    }
+    .stage.done { opacity: 0.9; border-color: rgba(34, 197, 94, 0.4); }
+    .stage.active { opacity: 1; border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25); }
+    .stage.online.active { border-color: var(--green); box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.25); }
+    .stage-title { font-size: 0.85rem; font-weight: 700; margin-bottom: 4px; }
+    .stage-desc { font-size: 0.78rem; color: var(--muted); }
+    .stage-meta { margin-top: 8px; font-size: 0.78rem; color: var(--accent); }
 
     /* Shift Progress */
     .shift-row {
@@ -153,7 +158,7 @@
     /* Cards Grid */
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
       gap: 16px;
       margin-bottom: 18px;
     }
@@ -210,6 +215,15 @@
     }
     th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
 
+    .model-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .model-bar select { flex: 1; min-width: 260px; }
+
     .toast {
       position: fixed;
       bottom: 20px;
@@ -229,16 +243,26 @@
       border: 1px solid #374151;
       border-radius: 12px;
       padding: 20px;
-      max-width: 440px;
+      max-width: 540px;
+      width: 92%;
     }
-    dialog::backdrop {
-      background: rgba(0, 0, 0, 0.7);
-    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
     .dialog-actions {
       display: flex;
       justify-content: flex-end;
       gap: 10px;
       margin-top: 16px;
+    }
+    .oauth-box {
+      background: #0b0f17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 0.78rem;
+      word-break: break-all;
+      margin: 8px 0 12px;
+      max-height: 110px;
+      overflow-y: auto;
     }
   </style>
 </head>
@@ -251,6 +275,10 @@
         <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
       </div>
     </header>
+
+    <div class="switching-banner" id="switchingBanner">
+      Switching model... Gateway is temporarily unavailable while downloading GGUF and loading VRAM.
+    </div>
 
     <!-- 4-Stage Pipeline -->
     <section class="panel">
@@ -324,11 +352,35 @@
         <div class="kv"><span class="k">Shape</span><span class="v" id="sessShape">-</span></div>
         <div class="kv"><span class="k">Variant</span><span class="v" id="sessVariant">-</span></div>
       </div>
+
+      <div class="card">
+        <h2>Token Usage <span class="badge info" id="usageBadge">0</span></h2>
+        <div class="kv"><span class="k">Total In (Prompt)</span><span class="v" id="tokTotalIn">0</span></div>
+        <div class="kv"><span class="k">Total Out (Reply)</span><span class="v" id="tokTotalOut">0</span></div>
+        <div class="kv"><span class="k">Today In</span><span class="v" id="tokTodayIn">0</span></div>
+        <div class="kv"><span class="k">Today Out</span><span class="v" id="tokTodayOut">0</span></div>
+      </div>
+    </section>
+
+    <!-- Model Switcher (Hugging Face GGUF) -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Model Switcher (Tesla T4 15 GB / 32k Context)</h2>
+        <button class="secondary" id="refreshModelsBtn" onclick="refreshModels()">Refresh Models</button>
+      </div>
+      <div class="model-bar">
+        <select id="modelSelect"></select>
+        <button id="switchModelBtn" onclick="switchModel()">Switch Model</button>
+      </div>
+      <div id="modelMeta" style="font-size:0.8rem;color:var(--muted);"></div>
     </section>
 
     <!-- Accounts in Vault -->
     <section class="panel">
-      <h2 style="margin:0 0 12px;font-size:0.95rem;color:var(--muted);text-transform:uppercase;">Accounts in Vault</h2>
+      <div class="panel-head">
+        <h2 class="panel-title">Accounts in Vault</h2>
+        <button onclick="openAddAccountDialog()">Tambah Akun</button>
+      </div>
       <table>
         <thead>
           <tr>
@@ -345,6 +397,7 @@
     </section>
   </div>
 
+  <!-- Shift Confirmation Dialog -->
   <dialog id="shiftDialog">
     <h3 style="margin-top:0;">Confirm Manual Shift Change</h3>
     <p id="shiftDialogText" style="font-size:0.9rem;color:var(--muted);"></p>
@@ -354,6 +407,27 @@
     <div class="dialog-actions">
       <button class="secondary" onclick="closeShiftDialog()">Cancel</button>
       <button class="warn" id="confirmShiftBtn" onclick="confirmShift()">Switch Shift</button>
+    </div>
+  </dialog>
+
+  <!-- Add Account OAuth Dialog -->
+  <dialog id="addAccountDialog">
+    <h3 style="margin-top:0;">Tambah Akun Colab (OAuth)</h3>
+    <p style="font-size:0.85rem;color:var(--muted);">
+      1. Buka URL otorisasi di bawah, login dengan akun Google baru, lalu salin URL redirect <code>http://localhost:8080/?code=...</code> dari address bar browser.
+    </p>
+    <div class="oauth-box" id="oauthUrlBox">Loading OAuth URL...</div>
+    <div style="display:flex;gap:8px;margin-bottom:12px;">
+      <a id="oauthOpenLink" href="#" target="_blank" rel="noopener" style="color:var(--accent);font-size:0.85rem;">Buka di Tab Baru</a>
+      <button type="button" class="secondary" style="padding:4px 10px;font-size:0.78rem;" onclick="copyOAuthURL()">Salin URL</button>
+    </div>
+    <p style="font-size:0.85rem;color:var(--muted);margin-bottom:6px;">
+      2. Tempel URL redirect (atau <code>code</code>) di sini:
+    </p>
+    <input id="oauthRedirectInput" type="text" placeholder="http://localhost:8080/?code=..." style="width:100%;" />
+    <div class="dialog-actions">
+      <button class="secondary" onclick="closeAddAccountDialog()">Batal</button>
+      <button id="submitAccountBtn" onclick="submitAddAccount()">Simpan Akun</button>
     </div>
   </dialog>
 
@@ -367,18 +441,23 @@
     });
 
     let pendingShiftIndex = null;
+    let currentOAuthURL = "";
 
     function showToast(msg, isErr = false) {
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.style.borderColor = isErr ? "#ef4444" : "#22c55e";
       el.style.display = "block";
-      setTimeout(() => { el.style.display = "none"; }, 4500);
+      setTimeout(() => { el.style.display = "none"; }, 5000);
     }
 
     function fmtTime(iso) {
       if (!iso || iso.startsWith("0001-")) return "-";
       return new Date(iso).toLocaleString();
+    }
+
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString();
     }
 
     async function refresh() {
@@ -392,9 +471,57 @@
       }
     }
 
+    async function loadModelsCatalog() {
+      try {
+        const res = await fetch("/api/models/catalog");
+        if (!res.ok) return;
+        const data = await res.json();
+        renderModelsCatalog(data);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function refreshModels() {
+      const btn = document.getElementById("refreshModelsBtn");
+      btn.disabled = true;
+      btn.textContent = "Refreshing...";
+      try {
+        const res = await fetch("/api/models/refresh", { method: "POST" });
+        const data = await res.json();
+        renderModelsCatalog(data);
+        showToast("Model catalog refreshed from Hugging Face");
+      } catch (e) {
+        showToast("Failed to refresh models", true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Refresh Models";
+      }
+    }
+
+    function renderModelsCatalog(data) {
+      const sel = document.getElementById("modelSelect");
+      const meta = document.getElementById("modelMeta");
+      const list = data.models || [];
+      const compatible = list.filter(m => m.fits_t4);
+      const incompatibleCount = list.length - compatible.length;
+
+      sel.innerHTML = "";
+      compatible.forEach(m => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `[${m.flag}] ${m.name} (~${m.est_vram_gb} GB VRAM)`;
+        sel.appendChild(opt);
+      });
+
+      meta.textContent = `Cached at ${fmtTime(data.fetched_at)} · ${compatible.length} model cocok T4 (${incompatibleCount} tidak muat disembunyikan)`;
+    }
+
     function render(d) {
       const st = d.state || {};
       const stage = st.stage || 1;
+
+      document.getElementById("switchingBanner").style.display = st.switching ? "block" : "none";
 
       for (let i = 1; i <= 4; i++) {
         const el = document.getElementById(`stage-${i}`);
@@ -424,9 +551,15 @@
 
       const gw = d.gateway || {};
       const gwBadge = document.getElementById("gwBadge");
-      gwBadge.textContent = gw.online ? "Online" : "Offline";
-      gwBadge.className = `badge ${gw.online ? "ok" : "off"}`;
-      document.getElementById("gwModel").textContent = gw.active_model || "-";
+      if (st.switching) {
+        gwBadge.textContent = "Switching";
+        gwBadge.className = "badge warn";
+      } else {
+        gwBadge.textContent = gw.online ? "Online" : "Offline";
+        gwBadge.className = `badge ${gw.online ? "ok" : "off"}`;
+      }
+      const activeModelLabel = st.active_model_source ? `${gw.active_model || "-"} (${st.active_model_source})` : (gw.active_model || "-");
+      document.getElementById("gwModel").textContent = activeModelLabel;
       document.getElementById("gwURL").textContent = gw.endpoint_url || "-";
       document.getElementById("gwChecked").textContent = fmtTime(gw.last_checked);
 
@@ -448,6 +581,13 @@
       document.getElementById("sessHW").textContent = st.hardware || (st.session_name ? "Tesla T4" : "-");
       document.getElementById("sessShape").textContent = st.shape || "-";
       document.getElementById("sessVariant").textContent = st.variant || "-";
+
+      const usage = d.usage || {};
+      document.getElementById("usageBadge").textContent = fmtNum((usage.total_in || 0) + (usage.total_out || 0));
+      document.getElementById("tokTotalIn").textContent = fmtNum(usage.total_in);
+      document.getElementById("tokTotalOut").textContent = fmtNum(usage.total_out);
+      document.getElementById("tokTodayIn").textContent = fmtNum(usage.today_in);
+      document.getElementById("tokTodayOut").textContent = fmtNum(usage.today_out);
 
       const tbody = document.getElementById("accountsBody");
       tbody.innerHTML = "";
@@ -505,6 +645,28 @@
       refresh();
     }
 
+    async function switchModel() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const modelID = document.getElementById("modelSelect").value;
+      if (!modelID) {
+        showToast("Select a model first", true);
+        return;
+      }
+      const res = await fetch("/api/models/switch", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model_id: modelID })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "Model switch failed", true);
+        return;
+      }
+      showToast(data.message || "Model switch started");
+      refresh();
+    }
+
     function openShiftDialog(idx, name) {
       pendingShiftIndex = idx;
       document.getElementById("shiftDialogText").textContent =
@@ -538,7 +700,67 @@
       refresh();
     }
 
+    async function openAddAccountDialog() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      document.getElementById("oauthUrlBox").textContent = "Generating OAuth URL...";
+      document.getElementById("oauthRedirectInput").value = "";
+      document.getElementById("addAccountDialog").showModal();
+
+      const res = await fetch("/api/accounts/oauth-url", { method: "GET", headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        document.getElementById("oauthUrlBox").textContent = data.error || "Failed to generate OAuth URL";
+        return;
+      }
+      currentOAuthURL = data.url;
+      document.getElementById("oauthUrlBox").textContent = data.url;
+      document.getElementById("oauthOpenLink").href = data.url;
+    }
+
+    function closeAddAccountDialog() {
+      document.getElementById("addAccountDialog").close();
+    }
+
+    function copyOAuthURL() {
+      if (!currentOAuthURL) return;
+      navigator.clipboard.writeText(currentOAuthURL);
+      showToast("OAuth URL copied");
+    }
+
+    async function submitAddAccount() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const redirectURL = document.getElementById("oauthRedirectInput").value.trim();
+      if (!redirectURL) {
+        showToast("Tempel URL redirect terlebih dahulu", true);
+        return;
+      }
+      const btn = document.getElementById("submitAccountBtn");
+      btn.disabled = true;
+      btn.textContent = "Menukar token...";
+      try {
+        const res = await fetch("/api/accounts/add", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ redirect_url: redirectURL })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || "Gagal menambah akun", true);
+          return;
+        }
+        closeAddAccountDialog();
+        showToast(data.message || "Akun berhasil ditambahkan");
+        refresh();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Simpan Akun";
+      }
+    }
+
     refresh();
+    loadModelsCatalog();
     setInterval(refresh, 5000);
   </script>
 </body>

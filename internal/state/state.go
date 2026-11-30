@@ -81,6 +81,9 @@ type State struct {
 	PreProvision        *PreProvisionInfo          `json:"pre_provision,omitempty"`
 	TunnelHealthy       bool                       `json:"tunnel_healthy"`
 	TunnelLastRestart   time.Time                  `json:"tunnel_last_restart,omitempty"`
+	ActiveModel         string                     `json:"active_model,omitempty"`
+	ActiveModelSource   string                     `json:"active_model_source,omitempty"`
+	Switching           bool                       `json:"switching,omitempty"`
 	UpdatedAt           time.Time                  `json:"updated_at"`
 }
 
