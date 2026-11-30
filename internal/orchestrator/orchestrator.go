@@ -19,6 +19,7 @@ import (
 // ColabBackend abstracts Colab CLI operations for testability.
 type ColabBackend interface {
 	ProvisionT4(ctx context.Context, acc vault.Account, sessionName string, timeout time.Duration) (colab.SessionInfo, error)
+	ListSessions(ctx context.Context, acc vault.Account) ([]colab.SessionInfo, error)
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
 	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
@@ -118,6 +119,8 @@ func (o *Orchestrator) ManualShift(ctx context.Context, accountIndex int) error 
 func (o *Orchestrator) Run(ctx context.Context) {
 	o.logger.Printf("[orchestrator] started (shift_max=%.2fh, pre_provision_before=%.2fh, session=%s)",
 		o.cfg.ShiftMaxHours, o.cfg.PreProvisionBeforeHrs, o.cfg.SessionName)
+
+	o.verifyAdoptedSession(ctx)
 
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -482,6 +485,52 @@ func (o *Orchestrator) checkLocalGateway(ctx context.Context) bool {
 	}
 	resp.Body.Close()
 	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized
+}
+
+// verifyAdoptedSession checks that a session loaded from state.json is still
+// alive in Colab before the tunnel tries to connect to it. If it is gone,
+// state is cleared to Stage 1 (Waiting for GPU) so a new session is provisioned.
+func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
+	st := o.store.Snapshot()
+	if st.SessionName == "" || st.CurrentAccountName == "" || st.Stage < state.StageInstallingModel {
+		return
+	}
+
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	if err != nil {
+		return
+	}
+	acc, ok := findAccountByName(accounts, st.CurrentAccountName)
+	if !ok {
+		o.clearDeadSession("Previous session account no longer in vault; waiting for GPU")
+		return
+	}
+
+	sessions, err := o.backend.ListSessions(ctx, acc)
+	if err != nil {
+		o.logger.Printf("[orchestrator] could not verify adopted session %s (%s): %v", st.SessionName, acc.Name, err)
+		return
+	}
+	for _, s := range sessions {
+		if s.Name == st.SessionName {
+			o.logger.Printf("[orchestrator] verified live adopted session %s on %s", st.SessionName, acc.Name)
+			return
+		}
+	}
+
+	o.logger.Printf("[orchestrator] adopted session %s on %s is no longer alive; clearing state to re-provision", st.SessionName, acc.Name)
+	o.clearDeadSession(fmt.Sprintf("Previous session %s on %s ended/preempted; waiting for GPU", st.SessionName, acc.Name))
+}
+
+func (o *Orchestrator) clearDeadSession(reason string) {
+	_ = o.store.Update(func(s *state.State) {
+		s.SessionName = ""
+		s.Stage = state.StageWaitingForGPU
+		s.Status = "waiting_for_gpu"
+		s.StageDetail = reason
+		s.TunnelHealthy = false
+		s.Switching = false
+	})
 }
 
 func findAccountByName(accounts []vault.Account, name string) (vault.Account, bool) {

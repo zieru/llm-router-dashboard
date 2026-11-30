@@ -16,8 +16,16 @@ import (
 
 type fakeBackend struct {
 	provisionFn func(acc vault.Account) (colab.SessionInfo, error)
+	sessionsFn  func(acc vault.Account) ([]colab.SessionInfo, error)
 	setupErr    error
 	released    []string
+}
+
+func (f *fakeBackend) ListSessions(_ context.Context, acc vault.Account) ([]colab.SessionInfo, error) {
+	if f.sessionsFn != nil {
+		return f.sessionsFn(acc)
+	}
+	return nil, nil
 }
 
 func (f *fakeBackend) ProvisionT4(_ context.Context, acc vault.Account, sessionName string, _ time.Duration) (colab.SessionInfo, error) {
@@ -212,5 +220,45 @@ func TestOrchestrator_MakeBeforeBreakRotation(t *testing.T) {
 	}
 	if len(backend.released) != 1 || backend.released[0] != "acc1:colab_router_engine" {
 		t.Fatalf("expected old session acc1 released, got %v", backend.released)
+	}
+}
+
+func TestOrchestrator_VerifyAdoptedSession(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+		s.TunnelHealthy = true
+	})
+
+	// When colab sessions returns empty (dead/preempted), state must reset to Stage 1.
+	backend := &fakeBackend{
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{}, nil
+		},
+	}
+	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+	orch.verifyAdoptedSession(context.Background())
+
+	st := store.Snapshot()
+	if st.Stage != state.StageWaitingForGPU || st.SessionName != "" || st.TunnelHealthy {
+		t.Fatalf("expected dead session to reset to Stage 1, got %+v", st)
+	}
+
+	// When colab sessions returns the live session, state must be preserved.
+	_ = store.Update(func(s *state.State) {
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+	backend.sessionsFn = func(_ vault.Account) ([]colab.SessionInfo, error) {
+		return []colab.SessionInfo{{Name: "colab_router_engine"}}, nil
+	}
+	orch.verifyAdoptedSession(context.Background())
+	if store.Snapshot().Stage != state.StageOnline || store.Snapshot().SessionName != "colab_router_engine" {
+		t.Fatalf("expected live session to be adopted, got %+v", store.Snapshot())
 	}
 }

@@ -37,6 +37,7 @@ type Supervisor struct {
 	logger          *log.Logger
 	httpClient      *http.Client
 	starter         Starter
+	sessionAliveFn  func(ctx context.Context, acc vault.Account, sessionName string) (alive bool, checked bool)
 	restartCooldown time.Duration
 
 	mu             sync.Mutex
@@ -65,6 +66,7 @@ func NewSupervisor(cfg *config.Config, store *state.Store, colabCli *colab.Clien
 		restartCh: make(chan struct{}, 1),
 	}
 	s.starter = s.defaultStartSSH
+	s.sessionAliveFn = s.defaultCheckSessionAlive
 	return s
 }
 
@@ -164,6 +166,24 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 	if !found {
 		s.logger.Printf("[tunnel] account %q not found in vault", st.CurrentAccountName)
 		return
+	}
+
+	if s.sessionAliveFn != nil {
+		if alive, checked := s.sessionAliveFn(ctx, targetAcc, st.SessionName); checked && !alive {
+			s.logger.Printf("[tunnel] session %s on %s is no longer alive; clearing state to waiting_for_gpu", st.SessionName, targetAcc.Name)
+			s.activeAccount = ""
+			s.activeSession = ""
+			s.consecFailures = 0
+			_ = s.store.Update(func(cur *state.State) {
+				cur.SessionName = ""
+				cur.Stage = state.StageWaitingForGPU
+				cur.Status = "waiting_for_gpu"
+				cur.StageDetail = fmt.Sprintf("Previous session %s on %s ended/preempted; waiting for GPU", st.SessionName, targetAcc.Name)
+				cur.TunnelHealthy = false
+				cur.Switching = false
+			})
+			return
+		}
 	}
 
 	procCtx, cancel := context.WithCancel(ctx)
@@ -445,4 +465,21 @@ func isOrphanedColabSSHCmd(cmdline, sessionName string) bool {
 		return true
 	}
 	return false
+}
+
+func (s *Supervisor) defaultCheckSessionAlive(ctx context.Context, acc vault.Account, sessionName string) (bool, bool) {
+	if s.colabCli == nil {
+		return false, false
+	}
+	sessions, err := s.colabCli.ListSessions(ctx, acc)
+	if err != nil {
+		s.logger.Printf("[tunnel] colab sessions check failed for %s: %v", acc.Name, err)
+		return false, false
+	}
+	for _, sess := range sessions {
+		if sess.Name == sessionName {
+			return true, true
+		}
+	}
+	return false, true
 }

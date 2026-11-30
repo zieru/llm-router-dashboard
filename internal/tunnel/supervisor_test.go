@@ -139,6 +139,7 @@ func TestSupervisor_ProbeFailuresTriggerRestart(t *testing.T) {
 
 	sup := NewSupervisor(cfg, store, colab.NewClient("colab", ""), nil)
 	sup.restartCooldown = 0
+	sup.sessionAliveFn = nil
 	var starts atomic.Int32
 	sup.starter = func(_ context.Context, _ vault.Account, _ string) (TunnelProcess, error) {
 		starts.Add(1)
@@ -176,5 +177,57 @@ func TestSupervisor_ProbeFailuresTriggerRestart(t *testing.T) {
 	sup.probeAndHeal(ctx)
 	if starts.Load() != 2 {
 		t.Fatalf("expected restart on 3rd failure, got %d starts", starts.Load())
+	}
+}
+
+func TestSupervisor_ClearsDeadSessionBeforeTunnel(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	accDir := filepath.Join(vaultDir, "acc1")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+
+	cfg := &config.Config{
+		VaultDir:              vaultDir,
+		TunnelLocalPort:       18000,
+		RemoteGatewayPort:     8000,
+		ProbeInterval:         time.Minute,
+		ProbeFailureThreshold: 3,
+	}
+
+	sup := NewSupervisor(cfg, store, colab.NewClient("colab", ""), nil)
+	sup.restartCooldown = 0
+	sup.sessionAliveFn = func(_ context.Context, _ vault.Account, _ string) (bool, bool) {
+		return false, true // checked=true, alive=false
+	}
+	var starts atomic.Int32
+	sup.starter = func(_ context.Context, _ vault.Account, _ string) (TunnelProcess, error) {
+		starts.Add(1)
+		return newFakeProc(), nil
+	}
+
+	sup.reconcile(context.Background(), false)
+	if starts.Load() != 0 {
+		t.Fatalf("expected SSH tunnel NOT to start for dead session, got %d starts", starts.Load())
+	}
+	st := store.Snapshot()
+	if st.Stage != state.StageWaitingForGPU || st.SessionName != "" || st.Status != "waiting_for_gpu" {
+		t.Fatalf("expected dead session state cleared to waiting_for_gpu, got %+v", st)
 	}
 }

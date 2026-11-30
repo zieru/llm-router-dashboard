@@ -372,6 +372,7 @@
         <select id="modelSelect"></select>
         <button id="switchModelBtn" onclick="switchModel()">Switch Model</button>
       </div>
+      <div id="modelList" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
       <div id="modelMeta" style="font-size:0.8rem;color:var(--muted);"></div>
     </section>
 
@@ -499,20 +500,71 @@
       }
     }
 
+    function copyRepoID(repo) {
+      navigator.clipboard.writeText(repo);
+      showToast(`Copied ${repo}`);
+    }
+
     function renderModelsCatalog(data) {
       const sel = document.getElementById("modelSelect");
+      const listEl = document.getElementById("modelList");
       const meta = document.getElementById("modelMeta");
       const list = data.models || [];
       const compatible = list.filter(m => m.fits_t4);
       const incompatibleCount = list.length - compatible.length;
 
       sel.innerHTML = "";
-      compatible.forEach(m => {
+      listEl.innerHTML = "";
+      compatible.forEach((m, idx) => {
         const opt = document.createElement("option");
         opt.value = m.id;
-        opt.textContent = `[${m.flag}] ${m.name} (~${m.est_vram_gb} GB VRAM)`;
+        opt.textContent = `[${m.flag}] ${m.repo} (${m.quant} · ~${m.est_vram_gb} GB VRAM)`;
         sel.appendChild(opt);
+
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:0.83rem;";
+
+        const left = document.createElement("div");
+        left.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
+
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "modelChoice";
+        radio.value = m.id;
+        radio.checked = idx === 0;
+        radio.onchange = () => { sel.value = m.id; };
+
+        const link = document.createElement("a");
+        link.href = `https://huggingface.co/${m.repo}`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = m.repo;
+        link.style.cssText = "color:var(--accent);text-decoration:none;user-select:text;-webkit-user-select:text;word-break:break-all;font-weight:600;";
+
+        const badge = document.createElement("span");
+        badge.className = "badge ok";
+        badge.textContent = `${m.flag} · ${m.quant} · ~${m.est_vram_gb} GB`;
+
+        left.appendChild(radio);
+        left.appendChild(link);
+        left.appendChild(badge);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "secondary";
+        copyBtn.textContent = "Copy";
+        copyBtn.style.cssText = "padding:4px 10px;font-size:0.76rem;flex-shrink:0;";
+        copyBtn.onclick = () => copyRepoID(m.repo);
+
+        row.appendChild(left);
+        row.appendChild(copyBtn);
+        listEl.appendChild(row);
       });
+
+      sel.onchange = () => {
+        const radios = listEl.querySelectorAll('input[name="modelChoice"]');
+        radios.forEach(r => { r.checked = (r.value === sel.value); });
+      };
 
       meta.textContent = `Cached at ${fmtTime(data.fetched_at)} · ${compatible.length} model cocok T4 (${incompatibleCount} tidak muat disembunyikan)`;
     }
@@ -536,7 +588,8 @@
         const accFail = (d.accounts || []).find(a => a.name === trying);
         const failCnt = accFail ? accFail.failures : (st.consecutive_failures || 0);
         const nextIn = accFail && accFail.next_retry_in ? ` | next retry in ${accFail.next_retry_in}` : "";
-        document.getElementById("stage-1-meta").textContent = `Trying: ${trying} | failures: ${failCnt}${nextIn}`;
+        const detail = st.stage_detail ? `${st.stage_detail} · ` : "";
+        document.getElementById("stage-1-meta").textContent = `${detail}Trying: ${trying} | failures: ${failCnt}${nextIn}`;
       } else if (stage === 2) {
         document.getElementById("stage-2-meta").textContent = st.stage_detail || "Installing model...";
       } else if (stage === 3) {
