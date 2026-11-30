@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/zieru/llm-router-dashboard/internal/accounts"
 	"github.com/zieru/llm-router-dashboard/internal/models"
+	"github.com/zieru/llm-router-dashboard/internal/orchestrator"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/updater"
 )
@@ -170,7 +172,13 @@ func (s *Server) handleShift(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.controller.ManualShift(r.Context(), *req.AccountIndex); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		code := http.StatusInternalServerError
+		if errors.Is(err, orchestrator.ErrShiftExpired) {
+			code = http.StatusRequestTimeout
+		} else if errors.Is(err, orchestrator.ErrSessionHealthy) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

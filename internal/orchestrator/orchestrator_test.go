@@ -284,3 +284,65 @@ func TestOrchestrator_DynamicVaultDiscovery(t *testing.T) {
 		t.Fatalf("expected CurrentAccountName=shift4, got %q", store.Snapshot().CurrentAccountName)
 	}
 }
+
+func TestOrchestrator_ManualShiftRejectsLiveHealthySession(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1", "acc2")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageLoadingVRAMTunnel
+		s.Status = "loading_vram_tunnel"
+	})
+
+	backend := &fakeBackend{
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{{Name: "colab_router_engine"}}, nil
+		},
+	}
+	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+
+	err := orch.handleManualShift(context.Background(), 1)
+	if !errors.Is(err, ErrSessionHealthy) {
+		t.Fatalf("expected ErrSessionHealthy when Stage 3/4 session is alive, got %v", err)
+	}
+	if len(backend.released) != 0 {
+		t.Fatalf("expected live session NOT to be released, got %v", backend.released)
+	}
+}
+
+func TestOrchestrator_StaleShiftRequestExpires(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1", "acc2")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+	})
+
+	backend := &fakeBackend{
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{{Name: "colab_router_engine"}}, nil
+		},
+	}
+	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go orch.Run(ctx)
+
+	reply := make(chan error, 1)
+	orch.shiftCh <- shiftRequest{
+		accountIndex: 1,
+		createdAt:    time.Now().Add(-35 * time.Second), // older than 30s TTL
+		reply:        reply,
+	}
+
+	err := <-reply
+	if !errors.Is(err, ErrShiftExpired) {
+		t.Fatalf("expected ErrShiftExpired for stale >30s request, got %v", err)
+	}
+	if len(backend.released) != 0 {
+		t.Fatalf("expected stale request NOT to release session, got %v", backend.released)
+	}
+}

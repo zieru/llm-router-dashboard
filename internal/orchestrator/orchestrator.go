@@ -48,8 +48,16 @@ type Orchestrator struct {
 	preProvActive bool
 }
 
+var (
+	ErrShiftExpired   = errors.New("shift request expired, coba lagi")
+	ErrSessionHealthy = errors.New("sesi baru saja online / masih hidup")
+)
+
+const manualShiftTTL = 30 * time.Second
+
 type shiftRequest struct {
 	accountIndex int
+	createdAt    time.Time
 	reply        chan error
 }
 
@@ -97,21 +105,35 @@ func (o *Orchestrator) TriggerClaim() bool {
 }
 
 // ManualShift requests an immediate switch to the specified account index.
+// If the orchestrator is busy and cannot process the request within 30s, it expires.
 func (o *Orchestrator) ManualShift(ctx context.Context, accountIndex int) error {
+	o.logger.Printf("[orchestrator] manual shift to account index %d requested", accountIndex)
 	req := shiftRequest{
 		accountIndex: accountIndex,
+		createdAt:    o.nowFn(),
 		reply:        make(chan error, 1),
 	}
+	shiftCtx, cancel := context.WithTimeout(ctx, manualShiftTTL)
+	defer cancel()
+
 	select {
 	case o.shiftCh <- req:
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-shiftCtx.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		o.logger.Printf("[orchestrator] manual shift to index %d expired before pickup", accountIndex)
+		return ErrShiftExpired
 	}
 	select {
 	case err := <-req.reply:
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-shiftCtx.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		o.logger.Printf("[orchestrator] manual shift to index %d timed out waiting for reply", accountIndex)
+		return ErrShiftExpired
 	}
 }
 
@@ -137,6 +159,12 @@ func (o *Orchestrator) Run(ctx context.Context) {
 		case <-o.triggerCh:
 			continue
 		case req := <-o.shiftCh:
+			if o.nowFn().Sub(req.createdAt) > manualShiftTTL {
+				o.logger.Printf("[orchestrator] dropping stale manual shift request for index %d (age %.1fs)",
+					req.accountIndex, o.nowFn().Sub(req.createdAt).Seconds())
+				req.reply <- ErrShiftExpired
+				continue
+			}
 			req.reply <- o.handleManualShift(ctx, req.accountIndex)
 		case <-ticker.C:
 		}
@@ -343,6 +371,16 @@ func (o *Orchestrator) handleManualShift(ctx context.Context, accountIndex int) 
 
 	st := o.store.Snapshot()
 	if oldAcc, ok := findAccountByName(accounts, st.CurrentAccountName); ok && st.SessionName != "" {
+		if st.Stage == state.StageLoadingVRAMTunnel || st.Stage == state.StageOnline {
+			if sessions, listErr := o.backend.ListSessions(ctx, oldAcc); listErr == nil {
+				for _, sess := range sessions {
+					if sess.Name == st.SessionName {
+						o.logger.Printf("[orchestrator] manual shift rejected: session %s (%s) is alive at stage %d", st.SessionName, oldAcc.Name, st.Stage)
+						return fmt.Errorf("%w: sesi %s (%s) sedang aktif di stage %d; tidak di-release", ErrSessionHealthy, st.SessionName, oldAcc.Name, st.Stage)
+					}
+				}
+			}
+		}
 		o.logger.Printf("[orchestrator] manual shift: releasing current session %s (%s)", st.SessionName, oldAcc.Name)
 		_ = o.backend.ReleaseSession(ctx, oldAcc, st.SessionName)
 	}

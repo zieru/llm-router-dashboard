@@ -477,14 +477,22 @@
     }
 
     let pendingShiftIndex = null;
+    let shiftInFlight = false;
     let currentOAuthURL = "";
+    let toastTimer = null;
 
-    function showToast(msg, isErr = false) {
+    function showToast(msg, isErr = false, persistent = false) {
       const el = document.getElementById("toast");
       el.textContent = msg;
-      el.style.borderColor = isErr ? "#ef4444" : "#22c55e";
+      el.style.borderColor = isErr ? "#ef4444" : (persistent ? "#38bdf8" : "#22c55e");
       el.style.display = "block";
-      setTimeout(() => { el.style.display = "none"; }, 5000);
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      if (!persistent) {
+        toastTimer = setTimeout(() => { el.style.display = "none"; }, 5000);
+      }
     }
 
     function fmtTime(iso) {
@@ -709,8 +717,8 @@
           <td>${statusBadge}</td>
           <td>${backoff}</td>
           <td>
-            <button class="secondary" ${!acc.token_present ? "disabled" : ""} onclick="openShiftDialog(${acc.index}, '${acc.name}')">
-              Switch to this shift
+            <button class="secondary" ${!acc.token_present || shiftInFlight ? "disabled" : ""} onclick="openShiftDialog(${acc.index}, '${acc.name}')">
+              ${shiftInFlight ? "Waiting..." : "Switch to this shift"}
             </button>
           </td>
         `;
@@ -778,24 +786,42 @@
     }
 
     async function confirmShift() {
-      if (pendingShiftIndex === null) return;
+      if (pendingShiftIndex === null || shiftInFlight) return;
       const headers = getAuthHeaders();
       if (!headers) return;
       const idx = pendingShiftIndex;
       closeShiftDialog();
-      showToast(`Switching shift to account index ${idx}...`);
-      const res = await fetch("/api/shift", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ account_index: idx })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showToast(data.error || "Shift change failed", true);
-        return;
-      }
-      showToast(data.message || "Shift change initiated");
+
+      shiftInFlight = true;
       refresh();
+      showToast(`Mengirim permintaan pindah shift ke index ${idx} (menunggu orchestrator)...`, false, true);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+      try {
+        const res = await fetch("/api/shift", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ account_index: idx }),
+          signal: controller.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || "Shift change failed", true);
+          return;
+        }
+        showToast(data.message || "Shift change initiated");
+      } catch (e) {
+        if (e && e.name === "AbortError") {
+          showToast("Shift request expired (30s timeout), coba lagi", true);
+        } else {
+          showToast("Shift request failed: " + (e && e.message ? e.message : e), true);
+        }
+      } finally {
+        clearTimeout(timeoutId);
+        shiftInFlight = false;
+        refresh();
+      }
     }
 
     async function openAddAccountDialog() {
