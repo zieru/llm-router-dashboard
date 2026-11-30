@@ -5,3 +5,6 @@ state.json.tmp
 orchestrator.log
 .colab-accounts/
 bin/
+
+__pycache__/
+*.pyc
