@@ -269,7 +269,10 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>Colab LLM Router Dashboard</h1>
+      <div>
+        <h1>Colab LLM Router Dashboard</h1>
+        <div id="buildInfoLine" style="font-size:0.75rem;color:var(--muted);margin-top:2px;">Build: unknown</div>
+      </div>
       <div class="controls">
         <span id="versionBadge" class="badge" style="display:none;"></span>
         <span id="stoppedBadge" class="badge off" style="display:none;">Stopped</span>
@@ -920,6 +923,20 @@
     function render(d) {
       const st = d.state || {};
       const stage = st.stage || 1;
+
+      const buildLine = document.getElementById("buildInfoLine");
+      if (buildLine) {
+        const bi = d.build_info || {};
+        const btWIB = bi.build_time_wib || "unknown";
+        const commit = bi.commit || "unknown";
+        if (btWIB === "unknown" && commit === "unknown") {
+          buildLine.textContent = "Build: unknown";
+          buildLine.title = "";
+        } else {
+          buildLine.textContent = `Build: ${btWIB} (${commit})`;
+          buildLine.title = bi.build_time && bi.build_time !== "unknown" ? `UTC: ${bi.build_time}` : "";
+        }
+      }
 
       const nextActive = st.active_model || (d.gateway && d.gateway.active_model) || "";
       const nextAlias = d.model_alias || "auto";

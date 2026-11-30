@@ -177,3 +177,31 @@ func TestDashboard_PrunesGhostFavourites(t *testing.T) {
 		t.Fatalf("expected persisted pruned favourites, got %v", got)
 	}
 }
+
+func TestDashboard_VersionEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	store, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(&config.Config{StateFile: statePath}, store, nil)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/version, got %d", rec.Code)
+	}
+	var info struct {
+		Commit       string `json:"commit"`
+		BuildTime    string `json:"build_time"`
+		BuildTimeWIB string `json:"build_time_wib"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Commit != "unknown" || info.BuildTime != "unknown" || info.BuildTimeWIB != "unknown" {
+		t.Fatalf("expected unknown defaults when built without ldflags, got %+v", info)
+	}
+}
+

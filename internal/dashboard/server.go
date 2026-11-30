@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zieru/llm-router-dashboard/internal/buildinfo"
 	"github.com/zieru/llm-router-dashboard/internal/config"
 	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
@@ -87,9 +88,10 @@ type DashboardPayload struct {
 	AutoRotationIn   string        `json:"auto_rotation_in"`
 	ShiftProgressPct  float64       `json:"shift_progress_pct"`
 	ShiftMaxHours     float64       `json:"shift_max_hours"`
-	ModelAlias        string        `json:"model_alias"`
-	AutoUpdateEnabled bool          `json:"auto_update_enabled"`
-	Timestamp         time.Time     `json:"timestamp"`
+	ModelAlias        string         `json:"model_alias"`
+	AutoUpdateEnabled bool           `json:"auto_update_enabled"`
+	BuildInfo         buildinfo.Info `json:"build_info"`
+	Timestamp         time.Time      `json:"timestamp"`
 }
 
 // Server serves the web dashboard and status API.
@@ -124,6 +126,7 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	fileServer := http.FileServer(http.FS(sub))
 
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/version", s.handleVersion)
 	s.mux.HandleFunc("/api/trigger", s.proxyToControl)
 	s.mux.HandleFunc("/api/shift", s.proxyToControl)
 	s.mux.HandleFunc("/api/router/stop", s.proxyToControl)
@@ -222,11 +225,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ShiftMaxHours:     s.cfg.ShiftMaxHours,
 		ModelAlias:        s.cfg.ModelName,
 		AutoUpdateEnabled: st.IsAutoUpdateEnabled(s.cfg.AutoUpdate),
+		BuildInfo:         buildinfo.Current(),
 		Timestamp:         now,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(buildinfo.Current())
 }
 
 func (s *Server) pruneGhostFavourites(cat models.Catalog) []string {
