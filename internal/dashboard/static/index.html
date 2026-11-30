@@ -272,9 +272,12 @@
       <h1>Colab LLM Router Dashboard</h1>
       <div class="controls">
         <span id="versionBadge" class="badge" style="display:none;"></span>
+        <span id="stoppedBadge" class="badge off" style="display:none;">Stopped</span>
         <input id="apiKey" type="password" placeholder="GDQ_API_KEY (Bearer)" />
         <button type="button" class="secondary" id="logoutBtn" onclick="logout()">Logout</button>
         <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
+        <button type="button" id="startRouterBtn" onclick="startRouter()" disabled>Start</button>
+        <button type="button" class="secondary" id="stopRouterBtn" onclick="stopRouter()" style="border-color:#ef4444;color:#fca5a5;" disabled>Stop</button>
         <button type="button" class="secondary" id="updateBtn" onclick="triggerUpdate()" disabled>Update</button>
         <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:var(--muted);cursor:pointer;" title="Otomatis cek &amp; update binary saat Stage 4 Online">
           <input type="checkbox" id="autoUpdateToggle" onchange="toggleAutoUpdate()" disabled />
@@ -663,13 +666,25 @@
       document.getElementById("switchingBanner").style.display = st.switching ? "block" : "none";
 
       const switchBtn = document.getElementById("switchModelBtn");
+      const hasKey = apiKeyInput.value.trim() !== "";
+      const isPaused = !!st.paused;
+      const isOnline = !isPaused && stage === 4 && !!st.session_name;
+
+      const stoppedBadge = document.getElementById("stoppedBadge");
+      if (stoppedBadge) stoppedBadge.style.display = isPaused ? "inline-block" : "none";
+
+      const startBtn = document.getElementById("startRouterBtn");
+      if (startBtn) startBtn.disabled = !hasKey || isOnline;
+
+      const stopBtn = document.getElementById("stopRouterBtn");
+      if (stopBtn) stopBtn.disabled = !hasKey || isPaused;
+
       if (switchBtn) {
-        const hasKey = apiKeyInput.value.trim() !== "";
-        switchBtn.disabled = !hasKey || stage !== 4 || !!st.switching || !st.session_name;
+        switchBtn.disabled = !hasKey || !isOnline || !!st.switching;
         if (st.switching) {
           switchBtn.textContent = "Switching...";
-        } else if (stage !== 4 || !st.session_name) {
-          switchBtn.textContent = "Switch Model (Offline)";
+        } else if (!isOnline) {
+          switchBtn.textContent = isPaused ? "Switch Model (Stopped)" : "Switch Model (Offline)";
         } else {
           switchBtn.textContent = "Switch Model";
         }
@@ -749,7 +764,7 @@
       document.getElementById("gpuEngine").textContent = gpu.engine || "-";
       document.getElementById("gpuCtx").textContent = gpu.context || "-";
 
-      document.getElementById("orchStatus").textContent = st.status || "-";
+      document.getElementById("orchStatus").textContent = st.paused ? "Stopped (Paused)" : (st.status || "-");
       document.getElementById("orchAccount").textContent = st.current_account_name || "-";
       document.getElementById("orchStart").textContent = fmtTime(st.shift_start);
       document.getElementById("orchRotations").textContent = st.total_rotations ?? 0;
@@ -1079,6 +1094,50 @@
         showToast("Auto-update request failed", true);
       } finally {
         el.disabled = apiKeyInput.value.trim() === "";
+      }
+    }
+
+    async function stopRouter() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const btn = document.getElementById("stopRouterBtn");
+      btn.disabled = true;
+      btn.textContent = "Stopping...";
+      try {
+        const res = await fetch("/api/router/stop", { method: "POST", headers });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || "Stop router failed", true);
+          return;
+        }
+        showToast(data.message || "Router stopped");
+        refresh();
+      } catch (e) {
+        showToast("Stop router request failed", true);
+      } finally {
+        btn.textContent = "Stop";
+      }
+    }
+
+    async function startRouter() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const btn = document.getElementById("startRouterBtn");
+      btn.disabled = true;
+      btn.textContent = "Starting...";
+      try {
+        const res = await fetch("/api/router/start", { method: "POST", headers });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || "Start router failed", true);
+          return;
+        }
+        showToast(data.message || "Router started");
+        refresh();
+      } catch (e) {
+        showToast("Start router request failed", true);
+      } finally {
+        btn.textContent = "Start";
       }
     }
 

@@ -70,6 +70,10 @@ func (a *AutoUpdater) Run(ctx context.Context) {
 // if a newer binary is available and the router is safely Stage 4 Online.
 func (a *AutoUpdater) CheckAndApply(ctx context.Context) bool {
 	st := a.store.Snapshot()
+	if st.Paused {
+		a.logger.Printf("[auto-update] check skipped: router is paused/stopped")
+		return false
+	}
 	if !st.IsAutoUpdateEnabled(a.defaultEnabled) {
 		a.logger.Printf("[auto-update] check skipped: auto-update is disabled")
 		return false

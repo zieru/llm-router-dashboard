@@ -56,6 +56,8 @@ type Orchestrator struct {
 	activeSSHFn      func() []string
 
 	switchMu         sync.Mutex
+	switchCancelMu   sync.Mutex
+	switchCancel     context.CancelFunc
 	sweepMu          sync.Mutex
 	preProvMu        sync.Mutex
 	preProvActive    bool
@@ -105,6 +107,10 @@ func (o *Orchestrator) SetModelManager(m *models.Manager) {
 // without waiting for backoff. It never kills a healthy running GPU session.
 func (o *Orchestrator) TriggerClaim() bool {
 	st := o.store.Snapshot()
+	if st.Paused {
+		o.logger.Printf("[orchestrator] Claim GPU ignored: router is stopped/paused (use Start to resume)")
+		return false
+	}
 	if st.Stage >= state.StageInstallingModel && st.SessionName != "" {
 		o.logger.Printf("[orchestrator] Claim GPU requested, but session %s (%s) is already active (stage %d); keeping healthy session",
 			st.SessionName, st.CurrentAccountName, st.Stage)
@@ -123,6 +129,103 @@ func (o *Orchestrator) TriggerClaim() bool {
 	default:
 	}
 	o.logger.Printf("[orchestrator] Manual GPU claim triggered")
+	return true
+}
+
+func (o *Orchestrator) cancelActiveSwitch() {
+	o.switchCancelMu.Lock()
+	cancel := o.switchCancel
+	o.switchCancelMu.Unlock()
+	if cancel != nil {
+		o.logger.Printf("[orchestrator] cancelling in-flight model switch due to router stop")
+		cancel()
+	}
+}
+
+// StopRouter stops any active Colab session (and cancels any running SwitchModel),
+// shuts down the SSH tunnel, and persists paused=true in state.json so provisioning
+// does not resume even after router restart/re-exec.
+func (o *Orchestrator) StopRouter(ctx context.Context) error {
+	o.logger.Printf("[orchestrator] StopRouter requested by user")
+	o.cancelActiveSwitch()
+
+	st := o.store.Snapshot()
+	o.backend.SetActiveSessionLock("", "")
+
+	// Persist paused=true immediately so step(), tunnel, and auto-update all halt.
+	_ = o.store.Update(func(s *state.State) {
+		s.Paused = true
+		s.Switching = false
+		s.TunnelHealthy = false
+		s.SessionName = ""
+		s.SessionEndpoint = ""
+		s.PreProvision = nil
+		s.Stage = state.StageWaitingForGPU
+		s.Status = "stopped"
+		s.StageDetail = "Router stopped by user (paused)"
+	})
+
+	if o.tunnel != nil {
+		o.tunnel.TriggerRestart()
+	}
+
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
+	if err == nil {
+		if st.CurrentAccountName != "" && (st.SessionEndpoint != "" || st.SessionName != "") {
+			if acc, ok := findAccountByName(accounts, st.CurrentAccountName); ok {
+				if st.SessionEndpoint != "" {
+					if stopErr := o.backend.StopEndpoint(ctx, acc, st.SessionEndpoint); stopErr != nil {
+						o.logger.Printf("[orchestrator] StopRouter: stop endpoint %s (%s) warning: %v", st.SessionEndpoint, acc.Name, stopErr)
+					} else {
+						o.logger.Printf("[orchestrator] StopRouter: stopped active Colab endpoint %s (%s)", st.SessionEndpoint, acc.Name)
+					}
+				} else {
+					if relErr := o.backend.ReleaseSession(ctx, acc, st.SessionName); relErr != nil {
+						o.logger.Printf("[orchestrator] StopRouter: release session %s (%s) warning: %v", st.SessionName, acc.Name, relErr)
+					} else {
+						o.logger.Printf("[orchestrator] StopRouter: released active Colab session %s (%s)", st.SessionName, acc.Name)
+					}
+				}
+			}
+		}
+		if st.PreProvision != nil && st.PreProvision.AccountName != "" && st.PreProvision.SessionName != "" {
+			if preAcc, ok := findAccountByName(accounts, st.PreProvision.AccountName); ok {
+				_ = o.backend.ReleaseSession(ctx, preAcc, st.PreProvision.SessionName)
+			}
+		}
+	}
+
+	return nil
+}
+
+// StartRouter unpauses the router, resets account backoff timers, and triggers
+// immediate provisioning using the persisted SelectedModelID. No-op if already online.
+func (o *Orchestrator) StartRouter() bool {
+	st := o.store.Snapshot()
+	if !st.Paused && st.Stage == state.StageOnline && st.SessionName != "" {
+		o.logger.Printf("[orchestrator] StartRouter ignored: session %s (%s) is already online", st.SessionName, st.CurrentAccountName)
+		return false
+	}
+
+	_ = o.store.Update(func(s *state.State) {
+		s.Paused = false
+		if s.SessionName == "" {
+			s.Stage = state.StageWaitingForGPU
+			s.Status = "waiting_for_gpu"
+			s.StageDetail = "Router started by user; claiming GPU..."
+		}
+		for _, f := range s.AccountFailures {
+			if f != nil {
+				f.NextRetryAt = time.Time{}
+			}
+		}
+	})
+
+	select {
+	case o.triggerCh <- struct{}{}:
+	default:
+	}
+	o.logger.Printf("[orchestrator] Router started by user (paused=false, backoff cleared)")
 	return true
 }
 
@@ -169,7 +272,9 @@ func (o *Orchestrator) Run(ctx context.Context) {
 		o.logger.Printf("[orchestrator] clearing stale switching flag from previous run")
 		_ = o.store.Update(func(s *state.State) {
 			s.Switching = false
-			if s.Stage == state.StageOnline {
+			if s.Paused {
+				s.Status = "stopped"
+			} else if s.Stage == state.StageOnline {
 				s.Status = "online"
 			} else if s.Stage == state.StageLoadingVRAMTunnel {
 				s.Status = "loading_vram_tunnel"
@@ -179,10 +284,21 @@ func (o *Orchestrator) Run(ctx context.Context) {
 		})
 	}
 
-	o.verifyAdoptedSession(ctx)
-	if st := o.store.Snapshot(); st.Stage == state.StageOnline && o.checkLocalGateway(ctx) {
-		o.startupSweepDone = true
-		o.sweepOrphans(ctx)
+	if st := o.store.Snapshot(); st.Paused {
+		o.logger.Printf("[orchestrator] starting in paused/stopped state (persisted in state.json); provisioning disabled until Start")
+		_ = o.store.Update(func(s *state.State) {
+			s.Status = "stopped"
+			s.Stage = state.StageWaitingForGPU
+			if s.StageDetail == "" {
+				s.StageDetail = "Router stopped by user (paused)"
+			}
+		})
+	} else {
+		o.verifyAdoptedSession(ctx)
+		if st := o.store.Snapshot(); st.Stage == state.StageOnline && o.checkLocalGateway(ctx) {
+			o.startupSweepDone = true
+			o.sweepOrphans(ctx)
+		}
 	}
 
 	ticker := time.NewTicker(10 * time.Second)
@@ -213,6 +329,11 @@ func (o *Orchestrator) Run(ctx context.Context) {
 }
 
 func (o *Orchestrator) step(ctx context.Context) error {
+	st := o.store.Snapshot()
+	if st.Paused {
+		return nil
+	}
+
 	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return err
@@ -226,7 +347,7 @@ func (o *Orchestrator) step(ctx context.Context) error {
 		return nil
 	}
 
-	st := o.store.Snapshot()
+	st = o.store.Snapshot()
 
 	// If we don't have an active session, try to provision one.
 	if st.SessionName == "" || st.Stage == state.StageWaitingForGPU {
@@ -749,7 +870,15 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		switchTimeout = o.cfg.SetupTimeout
 	}
 	switchCtx, cancel := context.WithTimeout(ctx, switchTimeout)
-	defer cancel()
+	o.switchCancelMu.Lock()
+	o.switchCancel = cancel
+	o.switchCancelMu.Unlock()
+	defer func() {
+		o.switchCancelMu.Lock()
+		o.switchCancel = nil
+		o.switchCancelMu.Unlock()
+		cancel()
+	}()
 
 	o.logger.Printf("[orchestrator] switching model to %s (%s)", opt.Name, opt.Repo)
 	_ = o.store.Update(func(s *state.State) {
@@ -763,7 +892,9 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		if !switchedOK {
 			_ = o.store.Update(func(s *state.State) {
 				s.Switching = false
-				if s.Stage >= state.StageOnline && s.SessionName != "" {
+				if s.Paused {
+					s.Status = "stopped"
+				} else if s.Stage >= state.StageOnline && s.SessionName != "" {
 					s.Status = "online"
 				}
 			})
@@ -831,6 +962,10 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		switchTimeout,
 	)
 	if err != nil {
+		if o.store.Snapshot().Paused {
+			o.logger.Printf("[orchestrator] model switch cancelled because router was stopped")
+			return errors.New("model switch cancelled: router stopped")
+		}
 		o.logger.Printf("[orchestrator] model switch failed: %v", err)
 		// Check if session was preempted during the switch.
 		if sessions, listErr := o.backend.ListSessions(ctx, acc); listErr == nil {
@@ -842,8 +977,12 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		}
 		_ = o.store.Update(func(s *state.State) {
 			s.Switching = false
-			s.Status = "online"
-			s.StageDetail = fmt.Sprintf("Model switch failed: %v", err)
+			if s.Paused {
+				s.Status = "stopped"
+			} else {
+				s.Status = "online"
+				s.StageDetail = fmt.Sprintf("Model switch failed: %v", err)
+			}
 		})
 		return err
 	}

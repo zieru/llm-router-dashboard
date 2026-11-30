@@ -150,8 +150,8 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		st = s.store.Snapshot()
 	}
 
-	// Only run tunnel when a session is in stage >= LoadingVRAMTunnel (3) and has an account + session.
-	wantActive := st.SessionName != "" && st.CurrentAccountName != "" && st.Stage >= state.StageLoadingVRAMTunnel
+	// Only run tunnel when router is not paused and a session is in stage >= LoadingVRAMTunnel (3).
+	wantActive := !st.Paused && st.SessionName != "" && st.CurrentAccountName != "" && st.Stage >= state.StageLoadingVRAMTunnel
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,7 +162,7 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 
 	if !wantActive {
 		if s.proc != nil {
-			s.logger.Printf("[tunnel] stopping tunnel (no active session in stage >= 3)")
+			s.logger.Printf("[tunnel] stopping tunnel (paused=%v, no active session in stage >= 3)", st.Paused)
 			s.stopCurrentLocked()
 		}
 		s.activeAccount = ""

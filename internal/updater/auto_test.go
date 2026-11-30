@@ -87,10 +87,19 @@ func TestAutoUpdater_GuardsAndApply(t *testing.T) {
 		t.Fatalf("expected skip when AutoUpdateEnabled=false")
 	}
 
-	// 4. Enabled + Stage 4 Online + not switching -> MUST update and trigger restart.
+	// 3b. Paused/Stopped -> MUST skip even when enabled and online.
 	enabled := true
 	_ = store.Update(func(s *state.State) {
 		s.AutoUpdateEnabled = &enabled
+		s.Paused = true
+	})
+	if auto.CheckAndApply(context.Background()) {
+		t.Fatalf("expected skip when Paused=true")
+	}
+
+	// 4. Enabled + not paused + Stage 4 Online + not switching -> MUST update and trigger restart.
+	_ = store.Update(func(s *state.State) {
+		s.Paused = false
 	})
 	if !auto.CheckAndApply(context.Background()) {
 		t.Fatalf("expected update to apply when online and enabled")

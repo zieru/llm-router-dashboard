@@ -126,6 +126,8 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	s.mux.HandleFunc("/api/status", s.handleStatus)
 	s.mux.HandleFunc("/api/trigger", s.proxyToControl)
 	s.mux.HandleFunc("/api/shift", s.proxyToControl)
+	s.mux.HandleFunc("/api/router/stop", s.proxyToControl)
+	s.mux.HandleFunc("/api/router/start", s.proxyToControl)
 	s.mux.HandleFunc("/api/logs", s.proxyToControl)
 	s.mux.HandleFunc("/api/vm-stats", s.proxyToControl)
 	s.mux.HandleFunc("/api/update", s.proxyToControl)

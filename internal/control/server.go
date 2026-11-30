@@ -26,6 +26,8 @@ type Controller interface {
 	TriggerClaim() bool
 	ManualShift(ctx context.Context, accountIndex int) error
 	SwitchModel(ctx context.Context, opt models.ModelOption) error
+	StopRouter(ctx context.Context) error
+	StartRouter() bool
 }
 
 // Server serves the authenticated Control API on 127.0.0.1:18081.
@@ -65,6 +67,8 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 	s.mux.HandleFunc("/api/health", s.withAuth(s.handleHealth))
 	s.mux.HandleFunc("/api/trigger", s.withAuth(s.handleTrigger))
 	s.mux.HandleFunc("/api/shift", s.withAuth(s.handleShift))
+	s.mux.HandleFunc("/api/router/stop", s.withAuth(s.handleRouterStop))
+	s.mux.HandleFunc("/api/router/start", s.withAuth(s.handleRouterStart))
 	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
 	s.mux.HandleFunc("/api/vm-stats", s.withAuth(s.handleVMStats))
 	s.mux.HandleFunc("/api/update", s.withAuth(s.handleUpdate))
@@ -467,6 +471,41 @@ func (s *Server) handleAutoUpdate(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"enabled": req.Enabled,
 		"message": "Auto-update " + statusText,
+	})
+}
+
+func (s *Server) handleRouterStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if err := s.controller.StopRouter(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"paused":  true,
+		"status":  "stopped",
+		"message": "Router stopped (sesi Colab & tunnel dimatikan, auto-provision dijeda)",
+	})
+}
+
+func (s *Server) handleRouterStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	started := s.controller.StartRouter()
+	msg := "Router started (memulai klaim GPU dengan model pilihan terakhir)"
+	if !started {
+		msg = "Router sudah aktif / online (no-op)"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"started": started,
+		"paused":  false,
+		"message": msg,
 	})
 }
 

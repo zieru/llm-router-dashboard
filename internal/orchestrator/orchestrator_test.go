@@ -717,5 +717,93 @@ func TestOrchestrator_ProvisionUsesPersistedSelectedModelAndAutoAlias(t *testing
 	}
 }
 
+func TestOrchestrator_StopAndStartRouter_PersistsPausedAndUsesSelectedModel(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	accDir := filepath.Join(vaultDir, "shift1")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{"access_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(tmp, "state.json")
+	store, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift1"
+		s.SessionName = "colab_router_engine"
+		s.SessionEndpoint = "gpu-t4-s-active"
+		s.SelectedModelID = "deepseek-r1-distill-qwen-7b-heretic"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+		s.AccountFailures["shift1"] = &state.AccountFailure{
+			Failures:    3,
+			NextRetryAt: time.Now().Add(time.Hour),
+		}
+	})
+
+	cfg := &config.Config{
+		VaultDir:     vaultDir,
+		ModelName:    "auto",
+		ModelContext: 32768,
+		SetupTimeout: time.Minute,
+	}
+	fb := &fakeBackend{}
+	tun := &fakeTunnel{}
+	orch := New(cfg, store, fb, tun, nil)
+
+	// StartRouter when already online -> no-op (false)
+	if orch.StartRouter() {
+		t.Fatalf("expected StartRouter to be no-op when already online")
+	}
+
+	// StopRouter -> stops active endpoint, triggers tunnel stop, persists paused=true
+	if err := orch.StopRouter(context.Background()); err != nil {
+		t.Fatalf("StopRouter failed: %v", err)
+	}
+	if len(fb.stoppedEndpoints) != 1 || fb.stoppedEndpoints[0] != "shift1:gpu-t4-s-active" {
+		t.Fatalf("expected active endpoint stopped, got %v", fb.stoppedEndpoints)
+	}
+	if tun.restarts != 1 {
+		t.Fatalf("expected tunnel TriggerRestart called to stop tunnel, got %d", tun.restarts)
+	}
+
+	// Reload state.json from disk to verify paused=true persists across restart/re-exec.
+	reloadedStore, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := reloadedStore.Snapshot()
+	if !st.Paused || st.Status != "stopped" || st.SessionName != "" {
+		t.Fatalf("expected persisted paused=true & status=stopped, got %+v", st)
+	}
+
+	// step() while paused MUST NOT provision.
+	orch2 := New(cfg, reloadedStore, fb, tun, nil)
+	if err := orch2.step(context.Background()); err != nil {
+		t.Fatalf("step while paused returned error: %v", err)
+	}
+	if fb.lastSetupSpec.ModelName != "" {
+		t.Fatalf("expected NO provisioning while paused, got %+v", fb.lastSetupSpec)
+	}
+
+	// StartRouter -> unpauses, clears backoff, and provisions persisted SelectedModelID with alias "auto".
+	if !orch2.StartRouter() {
+		t.Fatalf("expected StartRouter to return true when paused")
+	}
+	if err := orch2.step(context.Background()); err != nil {
+		t.Fatalf("step after StartRouter failed: %v", err)
+	}
+	if fb.lastSetupSpec.ModelName != "deepseek-r1-distill-qwen-7b-heretic" || fb.lastSetupSpec.ModelAlias != "auto" {
+		t.Fatalf("expected provision of persisted SelectedModelID with alias auto, got %+v", fb.lastSetupSpec)
+	}
+}
+
+
 
 

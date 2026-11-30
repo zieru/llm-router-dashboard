@@ -88,6 +88,7 @@ type State struct {
 	ActiveContext       int                        `json:"active_context,omitempty"`
 	ContextNote         string                     `json:"context_note,omitempty"`
 	Switching           bool                       `json:"switching,omitempty"`
+	Paused              bool                       `json:"paused,omitempty"`
 	AutoUpdateEnabled   *bool                      `json:"auto_update_enabled,omitempty"`
 	UpdatedAt           time.Time                  `json:"updated_at"`
 }

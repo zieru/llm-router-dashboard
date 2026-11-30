@@ -21,6 +21,8 @@ type mockController struct {
 	triggerCalled int
 	shiftIdx      int
 	shiftCalled   int
+	stopCalled    int
+	startCalled   int
 }
 
 func (m *mockController) TriggerClaim() bool {
@@ -36,6 +38,16 @@ func (m *mockController) ManualShift(_ context.Context, accountIndex int) error 
 
 func (m *mockController) SwitchModel(_ context.Context, _ models.ModelOption) error {
 	return nil
+}
+
+func (m *mockController) StopRouter(_ context.Context) error {
+	m.stopCalled++
+	return nil
+}
+
+func (m *mockController) StartRouter() bool {
+	m.startCalled++
+	return true
 }
 
 func TestControlAPI_AuthAndEndpoints(t *testing.T) {
@@ -215,3 +227,38 @@ func TestControlAPI_VMStats(t *testing.T) {
 		t.Fatalf("expected 200 with vm-stats JSON, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestControlAPI_RouterStartStop(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &mockController{}
+	srv := NewServer("secret-key", store, ctrl, nil)
+
+	// Unauthenticated -> 401
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/router/stop", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/router/stop, got %d", rec.Code)
+	}
+
+	// Authenticated stop -> 200
+	req := httptest.NewRequest(http.MethodPost, "/api/router/stop", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || ctrl.stopCalled != 1 {
+		t.Fatalf("expected 200 and stopCalled=1, got code=%d stopCalled=%d", rec.Code, ctrl.stopCalled)
+	}
+
+	// Authenticated start -> 200
+	req = httptest.NewRequest(http.MethodPost, "/api/router/start", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || ctrl.startCalled != 1 {
+		t.Fatalf("expected 200 and startCalled=1, got code=%d startCalled=%d", rec.Code, ctrl.startCalled)
+	}
+}
+
