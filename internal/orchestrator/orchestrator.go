@@ -26,9 +26,11 @@ type ColabBackend interface {
 	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
 }
 
-// TunnelNotifier is called when the active session/account changes so the tunnel restarts.
+// TunnelNotifier is called when the active session/account changes or pauses for maintenance.
 type TunnelNotifier interface {
 	TriggerRestart()
+	PauseForMaintenance()
+	ResumeFromMaintenance()
 }
 
 // Orchestrator manages multi-account Colab T4 provisioning, shift rotation,
@@ -631,9 +633,19 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 	_ = o.store.Update(func(s *state.State) {
 		s.Switching = true
 		s.Status = "switching"
-		s.StageDetail = fmt.Sprintf("Switching model to %s (downloading & loading VRAM)...", opt.Name)
+		s.StageDetail = fmt.Sprintf("Switching model to %s (pausing tunnel, downloading & loading VRAM)...", opt.Name)
 	})
 
+	if o.tunnel != nil {
+		o.logger.Printf("[orchestrator] pausing SSH tunnel before remote model switch")
+		o.tunnel.PauseForMaintenance()
+		defer func() {
+			o.logger.Printf("[orchestrator] resuming SSH tunnel after model switch")
+			o.tunnel.ResumeFromMaintenance()
+		}()
+	}
+
+	o.logger.Printf("[orchestrator] running remote model switch on %s (%s)", st.SessionName, acc.Name)
 	err = o.backend.SwitchModel(
 		ctx,
 		acc,

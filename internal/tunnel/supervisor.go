@@ -46,6 +46,7 @@ type Supervisor struct {
 	proc           TunnelProcess
 	procCancel     context.CancelFunc
 	consecFailures int
+	paused         bool
 	restartCh      chan struct{}
 }
 
@@ -76,6 +77,31 @@ func (s *Supervisor) TriggerRestart() {
 	case s.restartCh <- struct{}{}:
 	default:
 	}
+}
+
+// PauseForMaintenance temporarily stops the SSH tunnel and waits for the
+// Colab runtime SSH slot to clear so an SSH maintenance operation (like SwitchModel)
+// does not hit HTTP 429 "Already-active SSH session".
+func (s *Supervisor) PauseForMaintenance() {
+	s.mu.Lock()
+	s.paused = true
+	hadProc := s.stopCurrentLocked()
+	cooldown := s.restartCooldown
+	s.mu.Unlock()
+
+	s.logger.Printf("[tunnel] paused for maintenance (stopped_existing=%v)", hadProc)
+	if hadProc && cooldown > 0 {
+		time.Sleep(cooldown)
+	}
+}
+
+// ResumeFromMaintenance unpauses the tunnel supervisor and triggers an immediate reconnect.
+func (s *Supervisor) ResumeFromMaintenance() {
+	s.mu.Lock()
+	s.paused = false
+	s.mu.Unlock()
+	s.logger.Printf("[tunnel] resumed from maintenance; reconnecting tunnel")
+	s.TriggerRestart()
 }
 
 // Run supervises the tunnel until ctx is canceled.
@@ -113,6 +139,10 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.paused {
+		return
+	}
 
 	if !wantActive {
 		if s.proc != nil {
@@ -222,11 +252,12 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 
 func (s *Supervisor) probeAndHeal(ctx context.Context) {
 	s.mu.Lock()
+	paused := s.paused
 	hasProc := s.proc != nil
 	sess := s.activeSession
 	s.mu.Unlock()
 
-	if !hasProc || sess == "" {
+	if paused || !hasProc || sess == "" {
 		return
 	}
 

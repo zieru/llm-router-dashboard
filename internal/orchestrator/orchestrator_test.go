@@ -10,6 +10,7 @@ import (
 
 	"github.com/zieru/llm-router-dashboard/internal/colab"
 	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/vault"
 )
@@ -62,10 +63,20 @@ func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _
 
 type fakeTunnel struct {
 	restarts int
+	paused   int
+	resumed  int
 }
 
 func (f *fakeTunnel) TriggerRestart() {
 	f.restarts++
+}
+
+func (f *fakeTunnel) PauseForMaintenance() {
+	f.paused++
+}
+
+func (f *fakeTunnel) ResumeFromMaintenance() {
+	f.resumed++
 }
 
 func setupTestVault(t *testing.T, names ...string) (string, *state.Store, *config.Config) {
@@ -421,5 +432,30 @@ func TestOrchestrator_SweepOrphans(t *testing.T) {
 		if !want[got] {
 			t.Fatalf("unexpected stopped endpoint: %q (all=%v)", got, backend.stoppedEndpoints)
 		}
+	}
+}
+
+func TestOrchestrator_SwitchModelPausesAndResumesTunnel(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "shift5")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift5"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+
+	tun := &fakeTunnel{}
+	orch := New(cfg, store, &fakeBackend{}, tun, nil)
+	opt := models.DefaultModelOption()
+
+	if err := orch.SwitchModel(context.Background(), opt); err != nil {
+		t.Fatalf("unexpected SwitchModel error: %v", err)
+	}
+	if tun.paused != 1 || tun.resumed != 1 {
+		t.Fatalf("expected tunnel paused=1 and resumed=1, got paused=%d resumed=%d", tun.paused, tun.resumed)
+	}
+	if store.Snapshot().Switching || store.Snapshot().Status != "online" {
+		t.Fatalf("expected Switching=false and Status=online after switch, got %+v", store.Snapshot())
 	}
 }

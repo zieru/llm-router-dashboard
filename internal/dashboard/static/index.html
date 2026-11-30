@@ -280,7 +280,7 @@
     </header>
 
     <div class="switching-banner" id="switchingBanner">
-      Switching model... Gateway is temporarily unavailable while downloading GGUF and loading VRAM.
+      Switching model inside active Colab session (session is NOT released). Endpoint is briefly unavailable while downloading GGUF, pausing tunnel, and loading VRAM.
     </div>
 
     <!-- 4-Stage Pipeline -->
@@ -400,6 +400,9 @@
       </div>
       <div id="modelList" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
       <div id="modelMeta" style="font-size:0.8rem;color:var(--muted);"></div>
+      <div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">
+        Switch model berjalan di dalam sesi Colab yang sama (sesi tidak di-release): mengunduh GGUF, unload model lama, membuat &amp; load model baru ke VRAM. Endpoint sempat tidak tersedia sebentar selama tunnel dijeda.
+      </div>
     </section>
 
     <!-- Accounts in Vault -->
@@ -439,7 +442,7 @@
     <h3 style="margin-top:0;">Confirm Manual Shift Change</h3>
     <p id="shiftDialogText" style="font-size:0.9rem;color:var(--muted);"></p>
     <p style="font-size:0.85rem;color:var(--amber);font-weight:600;">
-      Warning: Switching releases the current Colab session and causes ~5-10 minutes of downtime while the new session boots.
+      Warning: Switching shifts releases the current Colab session and causes ~5-10 minutes of downtime while the new account session boots.
     </p>
     <div class="dialog-actions">
       <button class="secondary" onclick="closeShiftDialog()">Cancel</button>
