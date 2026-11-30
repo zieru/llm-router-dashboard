@@ -304,3 +304,53 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 		t.Fatalf("expected 2 ssh calls, 1 scp call, and MODEL_CONTEXT=49152, got ssh=%d scp=%d sawContext=%v", sshCalls, scpCalls, sawContext)
 	}
 }
+
+func TestSwitchModel_DualAliasCommand(t *testing.T) {
+	acc := makeTestAccount(t)
+	fr := &fakeRunner{
+		fn: func(_ context.Context, _ fakeCall) (string, string, error) {
+			return "", "", nil
+		},
+	}
+	cli := NewClient("colab", "")
+	cli.runner = fr
+	cli.SetModelContext(49152)
+
+	err := cli.SwitchModel(
+		context.Background(),
+		acc,
+		"colab_router_engine",
+		"/tmp/id_ed25519",
+		"qwen3-vl-8b-uncensored",
+		"qwen3-vl-8b-uncensored",
+		"deepseek-r1-distill-qwen-14b-heretic",
+		"https://huggingface.co/example/model.gguf",
+		"model.gguf",
+		"",
+		"",
+		time.Minute,
+	)
+	if err != nil {
+		t.Fatalf("SwitchModel failed: %v", err)
+	}
+	var script string
+	for _, c := range fr.calls {
+		if c.name == "ssh" {
+			script = c.args[len(c.args)-1]
+			break
+		}
+	}
+	if script == "" {
+		t.Fatalf("expected an ssh call, got %+v", fr.calls)
+	}
+	if !strings.Contains(script, `PARAMETER num_ctx 49152`) {
+		t.Fatalf("missing num_ctx 49152 in script: %s", script)
+	}
+	if !strings.Contains(script, `ollama create "qwen3-vl-8b-uncensored" -f /root/.colab-router/Modelfile.switch`) {
+		t.Fatalf("missing primary ollama create in script: %s", script)
+	}
+	if !strings.Contains(script, `ollama cp "qwen3-vl-8b-uncensored" "deepseek-r1-distill-qwen-14b-heretic" || echo "WARN:`) {
+		t.Fatalf("missing non-fatal dual alias ollama cp in script: %s", script)
+	}
+}
+

@@ -69,6 +69,7 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 	s.mux.HandleFunc("/api/vm-stats", s.withAuth(s.handleVMStats))
 	s.mux.HandleFunc("/api/update", s.withAuth(s.handleUpdate))
 	s.mux.HandleFunc("/api/update/status", s.withAuth(s.handleUpdateStatus))
+	s.mux.HandleFunc("/api/auto-update", s.withAuth(s.handleAutoUpdate))
 	s.mux.HandleFunc("/api/models/switch", s.withAuth(s.handleModelSwitch))
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.withAuth(s.handleOAuthURL))
 	s.mux.HandleFunc("/api/accounts/add", s.withAuth(s.handleAddAccount))
@@ -431,6 +432,37 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			s.onUpdateRestart(exePath, bakPath)
 		}(res.ExePath, res.BackupPath)
 	}
+}
+
+func (s *Server) handleAutoUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := s.store.Update(func(cur *state.State) {
+		v := req.Enabled
+		cur.AutoUpdateEnabled = &v
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	statusText := "disabled"
+	if req.Enabled {
+		statusText = "enabled"
+	}
+	s.logger.Printf("[control] auto-update %s via dashboard", statusText)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"enabled": req.Enabled,
+		"message": "Auto-update " + statusText,
+	})
 }
 
 func (s *Server) handleVMStats(w http.ResponseWriter, r *http.Request) {

@@ -442,7 +442,7 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 func (c *Client) SwitchModel(
 	ctx context.Context,
 	acc vault.Account,
-	sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string,
+	sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string,
 	timeout time.Duration,
 ) error {
 	env, err := c.AccountEnv(acc)
@@ -484,6 +484,9 @@ func (c *Client) SwitchModel(
 		sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"keep_alive\":0}' >/dev/null || true; ", oldModel))
 	}
 	sb.WriteString(fmt.Sprintf("ollama create %q -f /root/.colab-router/Modelfile.switch; ", targetModel))
+	if extraAlias != "" && extraAlias != targetModel {
+		sb.WriteString(fmt.Sprintf("ollama cp %q %q || echo \"WARN: ollama cp %s -> %s failed (non-fatal)\" >&2; ", targetModel, extraAlias, targetModel, extraAlias))
+	}
 	sb.WriteString(fmt.Sprintf("printf '%%s' %q > /root/.colab-router/active_model; ", targetModel))
 	sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"\",\"keep_alive\":-1}' >/dev/null || true", targetModel))
 

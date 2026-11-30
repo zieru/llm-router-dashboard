@@ -85,7 +85,16 @@ type State struct {
 	ActiveModel         string                     `json:"active_model,omitempty"`
 	ActiveModelSource   string                     `json:"active_model_source,omitempty"`
 	Switching           bool                       `json:"switching,omitempty"`
+	AutoUpdateEnabled   *bool                      `json:"auto_update_enabled,omitempty"`
 	UpdatedAt           time.Time                  `json:"updated_at"`
+}
+
+// IsAutoUpdateEnabled returns the persisted toggle if set, or defaultVal otherwise.
+func (s State) IsAutoUpdateEnabled(defaultVal bool) bool {
+	if s.AutoUpdateEnabled != nil {
+		return *s.AutoUpdateEnabled
+	}
+	return defaultVal
 }
 
 // Store provides thread-safe read/write access to state.json.

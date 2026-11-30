@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +24,7 @@ type ColabBackend interface {
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
 	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
-	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
+	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
 }
 
 // TunnelNotifier is called when the active session/account changes or pauses for maintenance.
@@ -645,7 +646,12 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		}()
 	}
 
-	o.logger.Printf("[orchestrator] running remote model switch on %s (%s)", st.SessionName, acc.Name)
+	extraAlias := strings.TrimSpace(opt.ID)
+	if extraAlias != "" && extraAlias != targetModel {
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) with dual alias: %s + %s", st.SessionName, acc.Name, targetModel, extraAlias)
+	} else {
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s)", st.SessionName, acc.Name)
+	}
 	err = o.backend.SwitchModel(
 		ctx,
 		acc,
@@ -653,6 +659,7 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		o.cfg.SSHKeyPath,
 		oldModel,
 		targetModel,
+		extraAlias,
 		opt.GGUFURL,
 		opt.GGUFFile,
 		opt.MMProjURL,

@@ -276,6 +276,10 @@
         <button type="button" class="secondary" id="logoutBtn" onclick="logout()">Logout</button>
         <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
         <button type="button" class="secondary" id="updateBtn" onclick="triggerUpdate()" disabled>Update</button>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:var(--muted);cursor:pointer;" title="Otomatis cek &amp; update binary saat Stage 4 Online">
+          <input type="checkbox" id="autoUpdateToggle" onchange="toggleAutoUpdate()" disabled />
+          Auto-Update
+        </label>
       </div>
     </header>
 
@@ -485,6 +489,8 @@
       const hasKey = apiKeyInput.value.trim() !== "";
       const btn = document.getElementById("updateBtn");
       if (btn) btn.disabled = !hasKey;
+      const autoToggle = document.getElementById("autoUpdateToggle");
+      if (autoToggle) autoToggle.disabled = !hasKey;
       const vmPanel = document.getElementById("vmStatsPanel");
       if (vmPanel) vmPanel.style.display = hasKey ? "block" : "none";
       if (!hasKey) {
@@ -646,6 +652,11 @@
     function render(d) {
       const st = d.state || {};
       const stage = st.stage || 1;
+
+      const autoToggle = document.getElementById("autoUpdateToggle");
+      if (autoToggle && typeof d.auto_update_enabled === "boolean") {
+        autoToggle.checked = d.auto_update_enabled;
+      }
 
       document.getElementById("switchingBanner").style.display = st.switching ? "block" : "none";
 
@@ -996,6 +1007,37 @@
       } finally {
         btn.disabled = apiKeyInput.value.trim() === "";
         btn.textContent = "Update";
+      }
+    }
+
+    async function toggleAutoUpdate() {
+      const el = document.getElementById("autoUpdateToggle");
+      if (!el) return;
+      const headers = getAuthHeaders();
+      if (!headers) {
+        el.checked = !el.checked;
+        return;
+      }
+      const desired = el.checked;
+      el.disabled = true;
+      try {
+        const res = await fetch("/api/auto-update", {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: desired })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          el.checked = !desired;
+          showToast(data.error || "Failed to update auto-update setting", true);
+          return;
+        }
+        showToast(data.message || ("Auto-update " + (desired ? "enabled" : "disabled")));
+      } catch (e) {
+        el.checked = !desired;
+        showToast("Auto-update request failed", true);
+      } finally {
+        el.disabled = apiKeyInput.value.trim() === "";
       }
     }
 

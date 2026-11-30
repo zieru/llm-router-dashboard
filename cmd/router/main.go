@@ -103,8 +103,9 @@ func main() {
 		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
 		ctrlSrv.SetTunnelBaseURL(cfg.LocalTunnelBaseURL())
 		ctrlSrv.SetOnUpdateRestart(triggerReexec)
+		autoUpd := updater.NewAutoUpdater(updater.New(), store, cfg.AutoUpdate, cfg.AutoUpdateCheckInterval, logger, triggerReexec)
 		var wg sync.WaitGroup
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			orch.Run(ctx)
@@ -112,6 +113,10 @@ func main() {
 		go func() {
 			defer wg.Done()
 			serveHTTP(ctx, cfg.ControlAPIAddr, ctrlSrv.Handler(), logger, "control-api")
+		}()
+		go func() {
+			defer wg.Done()
+			autoUpd.Run(ctx)
 		}()
 		wg.Wait()
 
@@ -133,9 +138,10 @@ func main() {
 		ctrlSrv.SetTunnelBaseURL(cfg.LocalTunnelBaseURL())
 		ctrlSrv.SetOnUpdateRestart(triggerReexec)
 		dashSrv := dashboard.NewServer(cfg, store, logger)
+		autoUpd := updater.NewAutoUpdater(updater.New(), store, cfg.AutoUpdate, cfg.AutoUpdateCheckInterval, logger, triggerReexec)
 
 		var wg sync.WaitGroup
-		wg.Add(4)
+		wg.Add(5)
 		go func() {
 			defer wg.Done()
 			sup.Run(ctx)
@@ -151,6 +157,10 @@ func main() {
 		go func() {
 			defer wg.Done()
 			serveHTTP(ctx, cfg.DashboardAddr, dashSrv.Handler(), logger, "dashboard")
+		}()
+		go func() {
+			defer wg.Done()
+			autoUpd.Run(ctx)
 		}()
 		wg.Wait()
 

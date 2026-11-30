@@ -259,6 +259,7 @@ func RollbackWatch(exePath, bakPath, healthURL string, timeout time.Duration) er
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized {
 				_ = os.Remove(bakPath)
+				fmt.Fprintf(os.Stderr, "[updater] rollback watch: new binary healthy (%s), removed backup\n", healthURL)
 				return nil
 			}
 		}
@@ -266,6 +267,7 @@ func RollbackWatch(exePath, bakPath, healthURL string, timeout time.Duration) er
 	}
 
 	// New binary failed to become healthy: restore backup.
+	fmt.Fprintf(os.Stderr, "[updater] rollback watch: health check timed out (%s), rolling back to %s\n", healthURL, bakPath)
 	if err := os.Rename(bakPath, exePath); err != nil {
 		return fmt.Errorf("rollback restore failed: %w", err)
 	}

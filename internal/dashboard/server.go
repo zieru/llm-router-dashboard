@@ -81,9 +81,10 @@ type DashboardPayload struct {
 	Accounts         []AccountView `json:"accounts"`
 	ShiftElapsed     string        `json:"shift_elapsed"`
 	AutoRotationIn   string        `json:"auto_rotation_in"`
-	ShiftProgressPct float64       `json:"shift_progress_pct"`
-	ShiftMaxHours    float64       `json:"shift_max_hours"`
-	Timestamp        time.Time     `json:"timestamp"`
+	ShiftProgressPct  float64       `json:"shift_progress_pct"`
+	ShiftMaxHours     float64       `json:"shift_max_hours"`
+	AutoUpdateEnabled bool          `json:"auto_update_enabled"`
+	Timestamp         time.Time     `json:"timestamp"`
 }
 
 // Server serves the web dashboard and status API.
@@ -124,6 +125,7 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	s.mux.HandleFunc("/api/vm-stats", s.proxyToControl)
 	s.mux.HandleFunc("/api/update", s.proxyToControl)
 	s.mux.HandleFunc("/api/update/status", s.proxyToControl)
+	s.mux.HandleFunc("/api/auto-update", s.proxyToControl)
 	s.mux.HandleFunc("/api/models/catalog", s.handleModelsCatalog)
 	s.mux.HandleFunc("/api/models/refresh", s.handleModelsRefresh)
 	s.mux.HandleFunc("/api/models/switch", s.proxyToControl)
@@ -201,16 +203,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	elapsedStr, remStr, pct := computeShiftTiming(st.ShiftStart, s.cfg.ShiftDuration(), now)
 
 	payload := DashboardPayload{
-		Gateway:          gw,
-		GPU:              gpu,
-		Usage:            usage,
-		State:            st,
-		Accounts:         accountViews,
-		ShiftElapsed:     elapsedStr,
-		AutoRotationIn:   remStr,
-		ShiftProgressPct: pct,
-		ShiftMaxHours:    s.cfg.ShiftMaxHours,
-		Timestamp:        now,
+		Gateway:           gw,
+		GPU:               gpu,
+		Usage:             usage,
+		State:             st,
+		Accounts:          accountViews,
+		ShiftElapsed:      elapsedStr,
+		AutoRotationIn:    remStr,
+		ShiftProgressPct:  pct,
+		ShiftMaxHours:     s.cfg.ShiftMaxHours,
+		AutoUpdateEnabled: st.IsAutoUpdateEnabled(s.cfg.AutoUpdate),
+		Timestamp:         now,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
