@@ -134,7 +134,7 @@ func makeTextModel(id, name, repo, ggufFile string, sizeBytes int64) ModelOption
 
 // BuiltinModels returns curated T4-compatible built-in models that are always
 // included in the catalog regardless of Hugging Face search ranking or cache age.
-func BuiltinModels() []ModelOption {
+func builtinBaseModels() []ModelOption {
 	return []ModelOption{
 		DefaultModelOption(),
 
@@ -166,15 +166,22 @@ func BuiltinModels() []ModelOption {
 	}
 }
 
+// BuiltinModels returns curated T4-compatible built-in models (base + all verified 8B-class variants).
+func BuiltinModels() []ModelOption {
+	return append(builtinBaseModels(), Builtin8BVariants()...)
+}
+
 func ensureBuiltins(cat Catalog) Catalog {
 	builtins := BuiltinModels()
-	existing := make(map[string]bool, len(cat.Models))
+	existingID := make(map[string]bool, len(cat.Models))
+	existingRQ := make(map[string]bool, len(cat.Models))
 	for _, m := range cat.Models {
-		existing[m.ID] = true
+		existingID[m.ID] = true
+		existingRQ[strings.ToLower(m.Repo+":"+m.Quant)] = true
 	}
 	var missing []ModelOption
 	for _, b := range builtins {
-		if !existing[b.ID] {
+		if !existingID[b.ID] && !existingRQ[strings.ToLower(b.Repo+":"+b.Quant)] {
 			missing = append(missing, b)
 		}
 	}
@@ -254,9 +261,10 @@ func (m *Manager) fetchFromHF(ctx context.Context) (Catalog, error) {
 	}
 
 	options := BuiltinModels()
-	seen := make(map[string]bool, len(options))
+	seen := make(map[string]bool, len(options)*2)
 	for _, b := range options {
 		seen[b.ID] = true
+		seen[b.Repo+":"+b.Quant] = true
 	}
 
 	for _, repo := range raw {

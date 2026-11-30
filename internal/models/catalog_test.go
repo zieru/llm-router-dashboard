@@ -143,3 +143,40 @@ func TestBuiltinDeepSeekModelsInCatalogAndFindByID(t *testing.T) {
 	}
 }
 
+func TestBuiltin8BVariants_HuihuiVisionAndNoDuplicates(t *testing.T) {
+	all := BuiltinModels()
+	if len(all) < 150 {
+		t.Fatalf("expected >=150 built-in models with 8B variants, got %d", len(all))
+	}
+
+	seenID := make(map[string]bool, len(all))
+	seenRQ := make(map[string]bool, len(all))
+	var foundHuihuiVL bool
+	for _, m := range all {
+		if seenID[m.ID] {
+			t.Fatalf("duplicate model ID in BuiltinModels: %s", m.ID)
+		}
+		seenID[m.ID] = true
+
+		rq := m.Repo + ":" + m.Quant
+		if seenRQ[rq] {
+			t.Fatalf("duplicate repo+quant in BuiltinModels: %s", rq)
+		}
+		seenRQ[rq] = true
+
+		if !m.FitsT4 || m.Flag != "cocok T4" {
+			t.Fatalf("built-in model %s should fit T4, got fits=%v flag=%q est=%.1f", m.ID, m.FitsT4, m.Flag, m.EstVRAMGB)
+		}
+		if m.ID == "huihui-qwen3-vl-8b-instruct-abliterated" {
+			foundHuihuiVL = true
+			if !m.Vision || m.MMProjFile == "" || m.MMProjURL == "" {
+				t.Fatalf("huihui-qwen3-vl-8b-instruct-abliterated must be vision with mmproj, got %+v", m)
+			}
+		}
+	}
+	if !foundHuihuiVL {
+		t.Fatalf("huihui-qwen3-vl-8b-instruct-abliterated missing from BuiltinModels")
+	}
+}
+
+
