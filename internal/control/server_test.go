@@ -262,3 +262,70 @@ func TestControlAPI_RouterStartStop(t *testing.T) {
 	}
 }
 
+func TestControlAPI_ModelFavourite(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	store, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelMgr := models.NewManager(filepath.Join(dir, "catalog.json"))
+	srv := NewServer("secret-key", store, &mockController{}, nil)
+	srv.SetModelManager(modelMgr)
+
+	// Unauthenticated -> 401
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/favourite", bytes.NewBufferString(`{"model_id":"deepseek-r1-distill-qwen-7b-heretic","favourite":true}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// Unknown model -> 404
+	req := httptest.NewRequest(http.MethodPost, "/api/models/favourite", bytes.NewBufferString(`{"model_id":"does-not-exist","favourite":true}`))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown model, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Add favourite -> 200, persists to disk
+	req = httptest.NewRequest(http.MethodPost, "/api/models/favourite", bytes.NewBufferString(`{"model_id":"deepseek-r1-distill-qwen-7b-heretic","favourite":true}`))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 adding favourite, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Adding same model twice should not duplicate
+	req = httptest.NewRequest(http.MethodPost, "/api/models/favourite", bytes.NewBufferString(`{"model_id":"deepseek-r1-distill-qwen-7b-heretic","favourite":true}`))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 re-adding favourite, got %d", rec.Code)
+	}
+
+	// Reload from disk to verify persistence across restarts
+	reloaded, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.Snapshot().FavouriteModels
+	if len(got) != 1 || got[0] != "deepseek-r1-distill-qwen-7b-heretic" {
+		t.Fatalf("expected persisted [deepseek-r1-distill-qwen-7b-heretic], got %v", got)
+	}
+
+	// Remove favourite -> 200, list becomes empty
+	req = httptest.NewRequest(http.MethodPost, "/api/models/favourite", bytes.NewBufferString(`{"model_id":"deepseek-r1-distill-qwen-7b-heretic","favourite":false}`))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 removing favourite, got %d", rec.Code)
+	}
+	if len(store.Snapshot().FavouriteModels) != 0 {
+		t.Fatalf("expected empty FavouriteModels after remove, got %v", store.Snapshot().FavouriteModels)
+	}
+}

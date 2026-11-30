@@ -75,6 +75,7 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 	s.mux.HandleFunc("/api/update/status", s.withAuth(s.handleUpdateStatus))
 	s.mux.HandleFunc("/api/auto-update", s.withAuth(s.handleAutoUpdate))
 	s.mux.HandleFunc("/api/models/switch", s.withAuth(s.handleModelSwitch))
+	s.mux.HandleFunc("/api/models/favourite", s.withAuth(s.handleModelFavourite))
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.withAuth(s.handleOAuthURL))
 	s.mux.HandleFunc("/api/accounts/add", s.withAuth(s.handleAddAccount))
 	return s
@@ -249,6 +250,62 @@ func (s *Server) handleModelSwitch(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"model":   opt.Name,
 		"message": "Model switch started; endpoint may be briefly unavailable while downloading and loading VRAM",
+	})
+}
+
+func (s *Server) handleModelFavourite(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ModelID   string `json:"model_id"`
+		Favourite bool   `json:"favourite"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ModelID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model_id is required"})
+		return
+	}
+	modelID := strings.TrimSpace(req.ModelID)
+	if req.Favourite && s.modelMgr != nil {
+		if _, ok := s.modelMgr.FindByID(r.Context(), modelID); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found in catalog"})
+			return
+		}
+	}
+
+	var updated []string
+	if err := s.store.Update(func(cur *state.State) {
+		var next []string
+		found := false
+		for _, id := range cur.FavouriteModels {
+			if id == modelID {
+				found = true
+				if req.Favourite {
+					next = append(next, id)
+				}
+				continue
+			}
+			next = append(next, id)
+		}
+		if req.Favourite && !found {
+			next = append(next, modelID)
+		}
+		cur.FavouriteModels = next
+		updated = append([]string{}, next...)
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if updated == nil {
+		updated = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"model_id":         modelID,
+		"favourite":        req.Favourite,
+		"favourite_models": updated,
 	})
 }
 

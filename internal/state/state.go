@@ -85,6 +85,7 @@ type State struct {
 	ActiveModel         string                     `json:"active_model,omitempty"`
 	ActiveModelSource   string                     `json:"active_model_source,omitempty"`
 	SelectedModelID     string                     `json:"selected_model_id,omitempty"`
+	FavouriteModels     []string                   `json:"favourite_models,omitempty"`
 	ActiveContext       int                        `json:"active_context,omitempty"`
 	ContextNote         string                     `json:"context_note,omitempty"`
 	Switching           bool                       `json:"switching,omitempty"`

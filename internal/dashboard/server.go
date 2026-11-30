@@ -136,6 +136,7 @@ func NewServer(cfg *config.Config, store *state.Store, logger *log.Logger) *Serv
 	s.mux.HandleFunc("/api/models/catalog", s.handleModelsCatalog)
 	s.mux.HandleFunc("/api/models/refresh", s.handleModelsRefresh)
 	s.mux.HandleFunc("/api/models/switch", s.proxyToControl)
+	s.mux.HandleFunc("/api/models/favourite", s.proxyToControl)
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.proxyToControl)
 	s.mux.HandleFunc("/api/accounts/add", s.proxyToControl)
 	s.mux.Handle("/", fileServer)
@@ -228,16 +229,47 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func (s *Server) pruneGhostFavourites(cat models.Catalog) []string {
+	st, err := s.store.LoadFromDisk()
+	if err != nil {
+		st = s.store.Snapshot()
+	}
+	if len(st.FavouriteModels) == 0 {
+		return []string{}
+	}
+	validIDs := make(map[string]bool, len(cat.Models))
+	for _, m := range cat.Models {
+		validIDs[m.ID] = true
+	}
+	cleaned := make([]string, 0, len(st.FavouriteModels))
+	changed := false
+	for _, id := range st.FavouriteModels {
+		if validIDs[id] {
+			cleaned = append(cleaned, id)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		_ = s.store.Update(func(cur *state.State) {
+			cur.FavouriteModels = cleaned
+		})
+	}
+	return cleaned
+}
+
 func (s *Server) handleModelsCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	cat, err := s.modelMgr.GetCatalog(r.Context(), false)
+	favs := s.pruneGhostFavourites(cat)
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]any{
 		"fetched_at": cat.FetchedAt,
 		"models":     cat.Models,
+		"favourites": favs,
 	}
 	if err != nil {
 		resp["warning"] = err.Error()
@@ -257,10 +289,12 @@ func (s *Server) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	favs := s.pruneGhostFavourites(cat)
 	resp := map[string]any{
 		"ok":         true,
 		"fetched_at": cat.FetchedAt,
 		"models":     cat.Models,
+		"favourites": favs,
 	}
 	if err != nil {
 		resp["warning"] = err.Error()

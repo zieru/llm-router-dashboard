@@ -138,3 +138,42 @@ func TestProbeGPU_OffloadWarningAnd100PercentGPU(t *testing.T) {
 	}
 }
 
+func TestDashboard_PrunesGhostFavourites(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	store, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.FavouriteModels = []string{"deepseek-r1-distill-qwen-7b-heretic", "nonexistent-ghost-model"}
+	})
+
+	srv := NewServer(&config.Config{StateFile: statePath}, store, nil)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/models/catalog", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/models/catalog, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Favourites []string `json:"favourites"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Favourites) != 1 || resp.Favourites[0] != "deepseek-r1-distill-qwen-7b-heretic" {
+		t.Fatalf("expected pruned favourites [deepseek-r1-distill-qwen-7b-heretic], got %v", resp.Favourites)
+	}
+
+	// Verify persisted state.json was also cleaned
+	reloaded, err := state.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.Snapshot().FavouriteModels
+	if len(got) != 1 || got[0] != "deepseek-r1-distill-qwen-7b-heretic" {
+		t.Fatalf("expected persisted pruned favourites, got %v", got)
+	}
+}

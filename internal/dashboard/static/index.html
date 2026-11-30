@@ -401,13 +401,32 @@
     <section class="panel">
       <div class="panel-head">
         <h2 class="panel-title">Model Switcher (Tesla T4 15 GB / 32k Context)</h2>
-        <button class="secondary" id="refreshModelsBtn" onclick="refreshModels()">Refresh Models</button>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.82rem;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="favOnlyToggle" onchange="onModelFilterChange()" />
+            &#9733; Favorit saja
+          </label>
+          <button class="secondary" id="refreshModelsBtn" onclick="refreshModels()">Refresh Models</button>
+        </div>
       </div>
-      <div class="model-bar">
-        <select id="modelSelect"></select>
+      <div class="model-bar" style="position:relative;">
+        <input type="hidden" id="modelSelect" value="" />
+        <div style="position:relative;flex:1;min-width:240px;">
+          <input
+            id="modelSearch"
+            type="text"
+            autocomplete="off"
+            placeholder="Cari model (ketik mis. qwen, 7b, deepseek, huihui, Q4_K_M)..."
+            style="width:100%;"
+            onfocus="openModelDropdown()"
+            oninput="onModelSearchInput()"
+            onkeydown="onModelSearchKeydown(event)"
+          />
+          <div id="modelDropdown" style="display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);max-height:280px;overflow-y:auto;background:var(--card);border:1px solid #374151;border-radius:8px;z-index:50;box-shadow:0 12px 28px rgba(0,0,0,0.45);"></div>
+        </div>
         <button id="switchModelBtn" onclick="switchModel()">Switch Model</button>
       </div>
-      <div id="modelList" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
+      <div id="modelList" style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
       <div id="modelMeta" style="font-size:0.8rem;color:var(--muted);"></div>
       <div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">
         Switch model berjalan di dalam sesi Colab yang sama (sesi tidak di-release): mengunduh GGUF, unload model lama, membuat &amp; load model baru ke VRAM. Endpoint sempat tidak tersedia sebentar selama tunnel dijeda.
@@ -590,73 +609,334 @@
       showToast(`Copied ${repo}`);
     }
 
-    function renderModelsCatalog(data) {
-      const sel = document.getElementById("modelSelect");
-      const listEl = document.getElementById("modelList");
-      const meta = document.getElementById("modelMeta");
-      const list = data.models || [];
-      const compatible = list.filter(m => m.fits_t4);
-      const incompatibleCount = list.length - compatible.length;
+    let catalogModels = [];
+    let catalogFetchedAt = "";
+    let catalogIncompatibleCount = 0;
+    let favouriteModelSet = new Set();
+    let currentActiveModelID = "";
+    let currentModelAlias = "auto";
+    let dropdownHighlightIdx = -1;
+    let dropdownOpen = false;
 
-      sel.innerHTML = "";
-      listEl.innerHTML = "";
-      compatible.forEach((m, idx) => {
-        const opt = document.createElement("option");
-        opt.value = m.id;
-        opt.textContent = `[${m.flag}] ${m.repo} (${m.quant} · ~${m.est_vram_gb} GB VRAM)`;
-        sel.appendChild(opt);
+    function getFilteredModels() {
+      const q = (document.getElementById("modelSearch")?.value || "").trim().toLowerCase();
+      const favOnly = !!document.getElementById("favOnlyToggle")?.checked;
+      const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+      const filtered = catalogModels.filter(m => {
+        if (favOnly && !favouriteModelSet.has(m.id)) return false;
+        if (tokens.length === 0) return true;
+        const aliasHit = (m.id === currentActiveModelID && currentModelAlias) ? currentModelAlias : "";
+        const hay = `${m.id} ${m.name} ${m.repo} ${m.quant} ${m.est_vram_gb}gb ${aliasHit}`.toLowerCase();
+        return tokens.every(t => hay.includes(t));
+      });
+      filtered.sort((a, b) => {
+        const fa = favouriteModelSet.has(a.id) ? 0 : 1;
+        const fb = favouriteModelSet.has(b.id) ? 0 : 1;
+        if (fa !== fb) return fa - fb;
+        const aa = a.id === currentActiveModelID ? 0 : 1;
+        const ab = b.id === currentActiveModelID ? 0 : 1;
+        if (aa !== ab) return aa - ab;
+        return 0;
+      });
+      return filtered;
+    }
 
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:0.83rem;";
+    function formatModelLabel(m) {
+      const aliasPart = (m.id === currentActiveModelID && currentModelAlias && currentModelAlias !== m.id)
+        ? ` [alias: ${currentModelAlias}]`
+        : "";
+      return `${m.name || m.id}${aliasPart} · ${m.quant} · ~${m.est_vram_gb} GB`;
+    }
+
+    function selectModel(m, closeDropdown = true) {
+      const hidden = document.getElementById("modelSelect");
+      const search = document.getElementById("modelSearch");
+      if (hidden) hidden.value = m.id;
+      if (search && closeDropdown) search.value = formatModelLabel(m);
+      if (closeDropdown) closeModelDropdown();
+      renderModelViews();
+    }
+
+    function openModelDropdown() {
+      dropdownOpen = true;
+      const search = document.getElementById("modelSearch");
+      const hidden = document.getElementById("modelSelect");
+      const selected = catalogModels.find(m => m.id === hidden?.value);
+      if (search && selected && search.value === formatModelLabel(selected)) {
+        search.select();
+      }
+      renderModelDropdown();
+    }
+
+    function closeModelDropdown() {
+      dropdownOpen = false;
+      dropdownHighlightIdx = -1;
+      const dd = document.getElementById("modelDropdown");
+      if (dd) dd.style.display = "none";
+    }
+
+    function onModelSearchInput() {
+      dropdownOpen = true;
+      dropdownHighlightIdx = 0;
+      renderModelViews();
+    }
+
+    function onModelFilterChange() {
+      dropdownHighlightIdx = 0;
+      renderModelViews();
+    }
+
+    function onModelSearchKeydown(ev) {
+      const items = getFilteredModels();
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeModelDropdown();
+        return;
+      }
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (!dropdownOpen) dropdownOpen = true;
+        if (items.length > 0) {
+          dropdownHighlightIdx = (dropdownHighlightIdx + 1) % items.length;
+        }
+        renderModelDropdown();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (!dropdownOpen) dropdownOpen = true;
+        if (items.length > 0) {
+          dropdownHighlightIdx = (dropdownHighlightIdx <= 0 ? items.length - 1 : dropdownHighlightIdx - 1);
+        }
+        renderModelDropdown();
+        return;
+      }
+      if (ev.key === "Enter") {
+        if (dropdownOpen && items.length > 0) {
+          ev.preventDefault();
+          const idx = dropdownHighlightIdx >= 0 && dropdownHighlightIdx < items.length ? dropdownHighlightIdx : 0;
+          selectModel(items[idx], true);
+        }
+      }
+    }
+
+    document.addEventListener("click", (ev) => {
+      const dd = document.getElementById("modelDropdown");
+      const search = document.getElementById("modelSearch");
+      if (!dd || !search) return;
+      if (!dd.contains(ev.target) && ev.target !== search) {
+        closeModelDropdown();
+      }
+    });
+
+    async function toggleFavouriteModel(modelID, ev) {
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const nextFav = !favouriteModelSet.has(modelID);
+      // Optimistic update for instant UI feedback without reload.
+      if (nextFav) favouriteModelSet.add(modelID);
+      else favouriteModelSet.delete(modelID);
+      renderModelViews();
+
+      try {
+        const res = await fetch("/api/models/favourite", {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ model_id: modelID, favourite: nextFav })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (nextFav) favouriteModelSet.delete(modelID);
+          else favouriteModelSet.add(modelID);
+          renderModelViews();
+          showToast(data.error || "Gagal menyimpan favorit", true);
+          return;
+        }
+        if (Array.isArray(data.favourite_models)) {
+          favouriteModelSet = new Set(data.favourite_models);
+          renderModelViews();
+        }
+        showToast(nextFav ? `Ditambahkan ke favorit: ${modelID}` : `Dihapus dari favorit: ${modelID}`);
+      } catch (e) {
+        if (nextFav) favouriteModelSet.delete(modelID);
+        else favouriteModelSet.add(modelID);
+        renderModelViews();
+        showToast("Request favorit gagal", true);
+      }
+    }
+
+    function createStarButton(modelID) {
+      const isFav = favouriteModelSet.has(modelID);
+      const star = document.createElement("button");
+      star.type = "button";
+      star.title = isFav ? "Hapus dari favorit" : "Simpan ke favorit";
+      star.textContent = isFav ? "★" : "☆";
+      star.style.cssText = `background:transparent;border:none;padding:2px 6px;font-size:1.05rem;cursor:pointer;flex-shrink:0;color:${isFav ? "#facc15" : "var(--muted)"};`;
+      star.onmousedown = (e) => e.preventDefault();
+      star.onclick = (e) => toggleFavouriteModel(modelID, e);
+      return star;
+    }
+
+    function renderModelDropdown() {
+      const dd = document.getElementById("modelDropdown");
+      if (!dd) return;
+      if (!dropdownOpen) {
+        dd.style.display = "none";
+        return;
+      }
+      const items = getFilteredModels();
+      dd.innerHTML = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:10px 12px;color:var(--muted);font-size:0.82rem;";
+        empty.textContent = "Tidak ada model cocok dengan filter.";
+        dd.appendChild(empty);
+        dd.style.display = "block";
+        return;
+      }
+      const selectedID = document.getElementById("modelSelect")?.value || "";
+      items.forEach((m, idx) => {
+        const optEl = document.createElement("div");
+        const isHi = idx === dropdownHighlightIdx;
+        const isSel = m.id === selectedID;
+        optEl.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border);font-size:0.82rem;background:${isHi ? "#1f2937" : (isSel ? "rgba(56,189,248,0.1)" : "transparent")};`;
+        optEl.onmouseenter = () => { dropdownHighlightIdx = idx; };
+        optEl.onmousedown = (e) => { e.preventDefault(); selectModel(m, true); };
 
         const left = document.createElement("div");
-        left.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
+        left.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;flex:1;";
+        left.appendChild(createStarButton(m.id));
 
-        const radio = document.createElement("input");
-        radio.type = "radio";
-        radio.name = "modelChoice";
-        radio.value = m.id;
-        radio.checked = idx === 0;
-        radio.onchange = () => { sel.value = m.id; };
+        const txt = document.createElement("div");
+        txt.style.cssText = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+        txt.textContent = formatModelLabel(m);
+        left.appendChild(txt);
 
-        const link = document.createElement("a");
-        link.href = `https://huggingface.co/${m.repo}`;
-        link.target = "_blank";
-        link.rel = "noopener";
-        link.textContent = m.repo;
-        link.style.cssText = "color:var(--accent);text-decoration:none;user-select:text;-webkit-user-select:text;word-break:break-all;font-weight:600;";
+        if (m.id === currentActiveModelID) {
+          const act = document.createElement("span");
+          act.className = "badge ok";
+          act.textContent = "AKTIF";
+          left.appendChild(act);
+        }
 
-        const badge = document.createElement("span");
-        badge.className = "badge ok";
-        badge.textContent = `${m.flag} · ${m.quant} · ~${m.est_vram_gb} GB`;
-
-        left.appendChild(radio);
-        left.appendChild(link);
-        left.appendChild(badge);
-
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "secondary";
-        copyBtn.textContent = "Copy";
-        copyBtn.style.cssText = "padding:4px 10px;font-size:0.76rem;flex-shrink:0;";
-        copyBtn.onclick = () => copyRepoID(m.repo);
-
-        row.appendChild(left);
-        row.appendChild(copyBtn);
-        listEl.appendChild(row);
+        optEl.appendChild(left);
+        dd.appendChild(optEl);
+        if (isHi) optEl.scrollIntoView({ block: "nearest" });
       });
+      dd.style.display = "block";
+    }
 
-      sel.onchange = () => {
-        const radios = listEl.querySelectorAll('input[name="modelChoice"]');
-        radios.forEach(r => { r.checked = (r.value === sel.value); });
-      };
+    function renderModelViews() {
+      const hidden = document.getElementById("modelSelect");
+      const listEl = document.getElementById("modelList");
+      const meta = document.getElementById("modelMeta");
+      const items = getFilteredModels();
 
-      meta.textContent = `Cached at ${fmtTime(data.fetched_at)} · ${compatible.length} model cocok T4 (${incompatibleCount} tidak muat disembunyikan)`;
+      if (hidden && !hidden.value && items.length > 0) {
+        hidden.value = items[0].id;
+      }
+      const selectedID = hidden?.value || "";
+
+      listEl.innerHTML = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:12px;color:var(--muted);font-size:0.83rem;";
+        empty.textContent = "Tidak ada model sesuai pencarian/filter.";
+        listEl.appendChild(empty);
+      } else {
+        items.forEach((m) => {
+          const row = document.createElement("div");
+          const isActive = m.id === currentActiveModelID;
+          row.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:0.83rem;${isActive ? "background:rgba(34,197,94,0.08);" : ""}`;
+
+          const left = document.createElement("div");
+          left.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
+
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = "modelChoice";
+          radio.value = m.id;
+          radio.checked = m.id === selectedID;
+          radio.onchange = () => selectModel(m, true);
+
+          left.appendChild(radio);
+          left.appendChild(createStarButton(m.id));
+
+          const link = document.createElement("a");
+          link.href = `https://huggingface.co/${m.repo}`;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = m.name || m.repo;
+          link.style.cssText = "color:var(--accent);text-decoration:none;user-select:text;-webkit-user-select:text;word-break:break-word;font-weight:600;";
+
+          const badge = document.createElement("span");
+          badge.className = "badge ok";
+          badge.textContent = `${m.flag} · ${m.quant} · ~${m.est_vram_gb} GB`;
+
+          left.appendChild(link);
+          left.appendChild(badge);
+
+          if (isActive) {
+            const act = document.createElement("span");
+            act.className = "badge info";
+            act.textContent = `AKTIF (alias: ${currentModelAlias})`;
+            left.appendChild(act);
+          }
+
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "secondary";
+          copyBtn.textContent = "Copy";
+          copyBtn.style.cssText = "padding:4px 10px;font-size:0.76rem;flex-shrink:0;";
+          copyBtn.onclick = () => copyRepoID(m.repo);
+
+          row.appendChild(left);
+          row.appendChild(copyBtn);
+          listEl.appendChild(row);
+        });
+      }
+
+      renderModelDropdown();
+      if (meta && !meta.dataset.hasContextNote) {
+        meta.textContent = `Cached at ${fmtTime(catalogFetchedAt)} · ${items.length}/${catalogModels.length} model tampil · ${favouriteModelSet.size} favorit (${catalogIncompatibleCount} tidak muat disembunyikan)`;
+      }
+    }
+
+    function renderModelsCatalog(data) {
+      const list = data.models || [];
+      catalogModels = list.filter(m => m.fits_t4);
+      catalogIncompatibleCount = list.length - catalogModels.length;
+      catalogFetchedAt = data.fetched_at || "";
+      if (Array.isArray(data.favourites)) {
+        favouriteModelSet = new Set(data.favourites);
+      }
+      renderModelViews();
     }
 
     function render(d) {
       const st = d.state || {};
       const stage = st.stage || 1;
+
+      const nextActive = st.active_model || (d.gateway && d.gateway.active_model) || "";
+      const nextAlias = d.model_alias || "auto";
+      const nextFavs = Array.isArray(st.favourite_models) ? st.favourite_models : null;
+      let catalogChanged = nextActive !== currentActiveModelID || nextAlias !== currentModelAlias;
+      currentActiveModelID = nextActive;
+      currentModelAlias = nextAlias;
+      if (nextFavs) {
+        const nextSet = new Set(nextFavs);
+        if (nextSet.size !== favouriteModelSet.size || [...nextSet].some(x => !favouriteModelSet.has(x))) {
+          favouriteModelSet = nextSet;
+          catalogChanged = true;
+        }
+      }
+      if (catalogChanged && catalogModels.length > 0) {
+        renderModelViews();
+      }
 
       const autoToggle = document.getElementById("autoUpdateToggle");
       if (autoToggle && typeof d.auto_update_enabled === "boolean") {
