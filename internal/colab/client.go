@@ -154,9 +154,8 @@ func (c *Client) ProvisionT4(ctx context.Context, acc vault.Account, sessionName
 		stdout, stderr, runErr := c.runner.Run(
 			runCtx, env, "",
 			c.bin, "new",
-			"--name", sessionName,
+			"--session", sessionName,
 			"--gpu", "T4",
-			"--variant", "GPU",
 		)
 		combined := stdout + "\n" + stderr
 
@@ -194,10 +193,10 @@ func (c *Client) ProvisionT4(ctx context.Context, acc vault.Account, sessionName
 					return s, nil
 				}
 			}
-			// Otherwise remove existing sessions to free a slot, then retry once.
+			// Otherwise stop existing sessions to free a slot, then retry once.
 			for _, s := range sessions {
 				if s.Name != "" {
-					_, _, _ = c.runner.Run(ctx, env, "", c.bin, "rm", s.Name)
+					_, _, _ = c.runner.Run(ctx, env, "", c.bin, "stop", "--session", s.Name)
 				}
 			}
 			return attempt()
@@ -258,35 +257,27 @@ func (c *Client) listSessionsWithEnv(ctx context.Context, env []string) ([]Sessi
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	stdout, stderr, err := c.runner.Run(listCtx, env, "", c.bin, "list", "--json")
-	if err == nil {
-		if parsed, ok := parseSessionsJSON(stdout); ok {
-			return parsed, nil
-		}
+	stdout, stderr, err := c.runner.Run(listCtx, env, "", c.bin, "sessions")
+	if err != nil {
+		return nil, fmt.Errorf("colab sessions failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
-
-	// Fallback to plain `colab list` without --json.
-	stdout2, stderr2, err2 := c.runner.Run(listCtx, env, "", c.bin, "list")
-	if err2 != nil {
-		return nil, fmt.Errorf("colab list failed: %w (%s %s)", err2, strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
-	}
-	if parsed, ok := parseSessionsJSON(stdout2); ok {
+	if parsed, ok := parseSessionsJSON(stdout); ok {
 		return parsed, nil
 	}
-	return parseSessionsTable(stdout2), nil
+	return parseSessionsTable(stdout), nil
 }
 
-// ReleaseSession deletes a Colab session for the given account.
+// ReleaseSession stops a Colab session for the given account.
 func (c *Client) ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error {
 	env, err := c.AccountEnv(acc)
 	if err != nil {
 		return err
 	}
-	rmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	stdout, stderr, err := c.runner.Run(rmCtx, env, "", c.bin, "rm", sessionName)
+	stdout, stderr, err := c.runner.Run(stopCtx, env, "", c.bin, "stop", "--session", sessionName)
 	if err != nil {
-		return fmt.Errorf("colab rm %s failed: %w (%s %s)", sessionName, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+		return fmt.Errorf("colab stop --session %s failed: %w (%s %s)", sessionName, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
 	return nil
 }
@@ -390,14 +381,50 @@ func parseSessionsTable(raw string) []SessionInfo {
 		if line == "" || strings.HasPrefix(line, "NAME") || strings.HasPrefix(line, "---") {
 			continue
 		}
+
+		// Real `colab sessions` format:
+		// [colab_router_engine] gpu-t4-s-euw4b0-2tj7oqpm0fbp6 | Hardware: T4 | Shape: Standard | Variant: GPU
+		if strings.HasPrefix(line, "[") {
+			closeIdx := strings.IndexByte(line, ']')
+			if closeIdx > 1 {
+				name := strings.TrimSpace(line[1:closeIdx])
+				rest := strings.TrimSpace(line[closeIdx+1:])
+				parts := strings.Split(rest, "|")
+
+				info := SessionInfo{
+					Name:     name,
+					Endpoint: strings.TrimSpace(parts[0]),
+					State:    "running",
+				}
+				for _, part := range parts[1:] {
+					kv := strings.SplitN(strings.TrimSpace(part), ":", 2)
+					if len(kv) != 2 {
+						continue
+					}
+					key := strings.ToLower(strings.TrimSpace(kv[0]))
+					val := strings.TrimSpace(kv[1])
+					switch key {
+					case "hardware":
+						info.Hardware = val
+					case "shape":
+						info.Shape = val
+					case "variant":
+						info.Variant = val
+					}
+				}
+				sessions = append(sessions, info)
+				continue
+			}
+		}
+
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
 		}
 		info := SessionInfo{
 			Name:     fields[0],
-			Hardware: "Tesla T4",
-			Shape:    "standard",
+			Hardware: "T4",
+			Shape:    "Standard",
 			Variant:  "GPU",
 			State:    "running",
 		}
@@ -405,9 +432,9 @@ func parseSessionsTable(raw string) []SessionInfo {
 			uf := strings.ToUpper(f)
 			switch {
 			case strings.Contains(uf, "T4"):
-				info.Hardware = "Tesla T4"
+				info.Hardware = "T4"
 			case strings.EqualFold(f, "highmem") || strings.EqualFold(f, "standard"):
-				info.Shape = strings.ToLower(f)
+				info.Shape = f
 			case strings.EqualFold(f, "GPU") || strings.EqualFold(f, "CPU") || strings.EqualFold(f, "TPU"):
 				info.Variant = strings.ToUpper(f)
 			}
