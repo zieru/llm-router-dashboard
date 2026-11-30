@@ -24,7 +24,9 @@ type ColabBackend interface {
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
 	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
-	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, modelContext int, timeout time.Duration) error
+	CheckOllama(ctx context.Context, acc vault.Account, sessionName, sshKeyPath string) error
+	EnsureSessionMapping(sessionName, endpoint string) error
+	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, modelContext int, expectedSizeBytes int64, timeout time.Duration) error
 }
 
 // TunnelNotifier is called when the active session/account changes or pauses for maintenance.
@@ -48,10 +50,13 @@ type Orchestrator struct {
 	triggerCh        chan struct{}
 	shiftCh          chan shiftRequest
 	verifyRetryDelay time.Duration
+	activeSSHFn      func() []string
 
-	sweepMu       sync.Mutex
-	preProvMu     sync.Mutex
-	preProvActive bool
+	switchMu         sync.Mutex
+	sweepMu          sync.Mutex
+	preProvMu        sync.Mutex
+	preProvActive    bool
+	startupSweepDone bool
 }
 
 var (
@@ -83,6 +88,7 @@ func New(cfg *config.Config, store *state.Store, backend ColabBackend, tunnel Tu
 		triggerCh:        make(chan struct{}, 1),
 		shiftCh:          make(chan shiftRequest, 4),
 		verifyRetryDelay: 5 * time.Second,
+		activeSSHFn:      colab.FindActiveSSHSessions,
 	}
 }
 
@@ -149,8 +155,26 @@ func (o *Orchestrator) Run(ctx context.Context) {
 	o.logger.Printf("[orchestrator] started (shift_max=%.2fh, pre_provision_before=%.2fh, session=%s)",
 		o.cfg.ShiftMaxHours, o.cfg.PreProvisionBeforeHrs, o.cfg.SessionName)
 
+	// Self-heal stale switching=true left over from an interrupted/crashed switch.
+	if st := o.store.Snapshot(); st.Switching {
+		o.logger.Printf("[orchestrator] clearing stale switching flag from previous run")
+		_ = o.store.Update(func(s *state.State) {
+			s.Switching = false
+			if s.Stage == state.StageOnline {
+				s.Status = "online"
+			} else if s.Stage == state.StageLoadingVRAMTunnel {
+				s.Status = "loading_vram_tunnel"
+			} else {
+				s.Status = "waiting_for_gpu"
+			}
+		})
+	}
+
 	o.verifyAdoptedSession(ctx)
-	o.sweepOrphans(ctx)
+	if st := o.store.Snapshot(); st.Stage == state.StageOnline && o.checkLocalGateway(ctx) {
+		o.startupSweepDone = true
+		o.sweepOrphans(ctx)
+	}
 
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -214,8 +238,17 @@ func (o *Orchestrator) step(ctx context.Context) error {
 				s.TunnelHealthy = true
 			})
 			o.logger.Printf("[orchestrator] Stage 4 Online: %s (%s) is serving", st.CurrentAccountName, st.SessionName)
+			if !o.startupSweepDone {
+				o.startupSweepDone = true
+				o.sweepOrphans(ctx)
+			}
 		}
 		return nil
+	}
+
+	if st.Stage == state.StageOnline && !o.startupSweepDone && o.checkLocalGateway(ctx) {
+		o.startupSweepDone = true
+		o.sweepOrphans(ctx)
 	}
 
 	// Active session: check shift rotation and pre-provisioning.
@@ -570,6 +603,13 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 					s.SessionEndpoint = matched.Endpoint
 				})
 			}
+			if matched.Endpoint != "" {
+				if mapErr := o.backend.EnsureSessionMapping(st.SessionName, matched.Endpoint); mapErr != nil {
+					o.logger.Printf("[orchestrator] warning: could not restore sessions.json mapping %s -> %s: %v", st.SessionName, matched.Endpoint, mapErr)
+				} else if matched.Name == "" || matched.Name == "[?]" || matched.Name == "?" {
+					o.logger.Printf("[orchestrator] restored sessions.json mapping %s -> %s", st.SessionName, matched.Endpoint)
+				}
+			}
 			return
 		}
 		if attempt == 0 && o.verifyRetryDelay > 0 {
@@ -608,11 +648,20 @@ func findAccountByName(accounts []vault.Account, name string) (vault.Account, bo
 }
 
 // SwitchModel downloads and loads a new GGUF model on the active Colab session,
-// unloading the previous model from VRAM first and marking state as "switching".
+// performing pre-checks (active session, Ollama alive), 15m timeout + self-healing,
+// dynamic active model naming, and dual-alias registration.
 func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) error {
+	if !o.switchMu.TryLock() {
+		return errors.New("model switch already in progress")
+	}
+	defer o.switchMu.Unlock()
+
 	st := o.store.Snapshot()
-	if st.SessionName == "" || st.CurrentAccountName == "" || st.Stage < state.StageLoadingVRAMTunnel {
-		return errors.New("no active Colab session ready for model switch")
+	if st.SessionName == "" || st.CurrentAccountName == "" || st.Stage < state.StageOnline {
+		return errors.New("no active Stage 4 Online Colab session ready for model switch")
+	}
+	if st.Switching {
+		return errors.New("model switch already in progress")
 	}
 
 	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
@@ -624,18 +673,49 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		return fmt.Errorf("active account %q not found in vault", st.CurrentAccountName)
 	}
 
+	// Pre-check 1: verify session is still alive in Colab before touching anything.
+	if sessions, listErr := o.backend.ListSessions(ctx, acc); listErr == nil {
+		if _, alive := colab.MatchLiveSession(sessions, st.SessionName, st.SessionEndpoint); !alive {
+			o.clearDeadSession(fmt.Sprintf("Session %s on %s is no longer alive; waiting for GPU", st.SessionName, acc.Name))
+			return errors.New("sesi Colab tidak aktif / sudah mati")
+		}
+	}
+
 	oldModel := st.ActiveModel
 	if oldModel == "" {
 		oldModel = o.cfg.ModelName
 	}
-	targetModel := o.cfg.ModelName // Keep gateway alias consistent for 9router
+	primaryModel := strings.TrimSpace(opt.ID)
+	if primaryModel == "" {
+		primaryModel = o.cfg.ModelName
+	}
+	compatAlias := strings.TrimSpace(o.cfg.ModelName)
+
+	switchTimeout := 15 * time.Minute
+	if o.cfg.SetupTimeout > 0 && o.cfg.SetupTimeout < switchTimeout {
+		switchTimeout = o.cfg.SetupTimeout
+	}
+	switchCtx, cancel := context.WithTimeout(ctx, switchTimeout)
+	defer cancel()
 
 	o.logger.Printf("[orchestrator] switching model to %s (%s)", opt.Name, opt.Repo)
 	_ = o.store.Update(func(s *state.State) {
 		s.Switching = true
 		s.Status = "switching"
-		s.StageDetail = fmt.Sprintf("Switching model to %s (pausing tunnel, downloading & loading VRAM)...", opt.Name)
+		s.StageDetail = fmt.Sprintf("Pre-checking Ollama & switching model to %s...", opt.Name)
 	})
+
+	switchedOK := false
+	defer func() {
+		if !switchedOK {
+			_ = o.store.Update(func(s *state.State) {
+				s.Switching = false
+				if s.Stage >= state.StageOnline && s.SessionName != "" {
+					s.Status = "online"
+				}
+			})
+		}
+	}()
 
 	if o.tunnel != nil {
 		o.logger.Printf("[orchestrator] pausing SSH tunnel before remote model switch")
@@ -646,38 +726,67 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		}()
 	}
 
-	ctxLen := config.ReadEnvInt(o.cfg.EnvPath, "MODEL_CONTEXT", o.cfg.ModelContext)
-	if ctxLen <= 0 {
-		ctxLen = 32768
-	}
-	if opt.SizeBytes > 7_500_000_000 && ctxLen > 32768 {
-		o.logger.Printf("[orchestrator] capping num_ctx to 32768 for large model %s (size=%d bytes)", opt.ID, opt.SizeBytes)
-		ctxLen = 32768
+	// Pre-check 2: verify Ollama (port 11434) is alive before downloading multi-GB GGUF.
+	if err := o.backend.CheckOllama(switchCtx, acc, st.SessionName, o.cfg.SSHKeyPath); err != nil {
+		o.logger.Printf("[orchestrator] pre-check failed before download: %v", err)
+		_ = o.store.Update(func(s *state.State) {
+			s.Switching = false
+			s.Status = "online"
+			s.StageDetail = fmt.Sprintf("Model switch aborted: %v", err)
+		})
+		return err
 	}
 
-	extraAlias := strings.TrimSpace(opt.ID)
-	if extraAlias != "" && extraAlias != targetModel {
-		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) with dual alias: %s + %s (num_ctx=%d)", st.SessionName, acc.Name, targetModel, extraAlias, ctxLen)
-	} else {
-		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) (num_ctx=%d)", st.SessionName, acc.Name, ctxLen)
+	rawCtx := config.ReadEnvInt(o.cfg.EnvPath, "MODEL_CONTEXT", o.cfg.ModelContext)
+	if rawCtx <= 0 {
+		rawCtx = 32768
 	}
+	ctxLen := rawCtx
+	contextNote := ""
+	if opt.SizeBytes > 7_500_000_000 && rawCtx > 32768 {
+		ctxLen = 32768
+		contextNote = fmt.Sprintf("num_ctx di-cap 32768 (dari %d) agar muat VRAM T4", rawCtx)
+		o.logger.Printf("[orchestrator] %s for %s (size=%d bytes)", contextNote, opt.ID, opt.SizeBytes)
+	}
+
+	_ = o.store.Update(func(s *state.State) {
+		s.StageDetail = fmt.Sprintf("Downloading & loading %s (num_ctx=%d)...", opt.Name, ctxLen)
+	})
+
+	if compatAlias != "" && compatAlias != primaryModel {
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s): primary=%s, compat_alias=%s, num_ctx=%d",
+			st.SessionName, acc.Name, primaryModel, compatAlias, ctxLen)
+	} else {
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s): model=%s, num_ctx=%d",
+			st.SessionName, acc.Name, primaryModel, ctxLen)
+	}
+
 	err = o.backend.SwitchModel(
-		ctx,
+		switchCtx,
 		acc,
 		st.SessionName,
 		o.cfg.SSHKeyPath,
 		oldModel,
-		targetModel,
-		extraAlias,
+		primaryModel,
+		compatAlias,
 		opt.GGUFURL,
 		opt.GGUFFile,
 		opt.MMProjURL,
 		opt.MMProjFile,
 		ctxLen,
-		o.cfg.SetupTimeout,
+		opt.SizeBytes,
+		switchTimeout,
 	)
 	if err != nil {
 		o.logger.Printf("[orchestrator] model switch failed: %v", err)
+		// Check if session was preempted during the switch.
+		if sessions, listErr := o.backend.ListSessions(ctx, acc); listErr == nil {
+			if _, alive := colab.MatchLiveSession(sessions, st.SessionName, st.SessionEndpoint); !alive {
+				o.logger.Printf("[orchestrator] session %s on %s died during model switch; clearing state", st.SessionName, acc.Name)
+				o.clearDeadSession(fmt.Sprintf("Session %s on %s preempted during model switch; waiting for GPU", st.SessionName, acc.Name))
+				return fmt.Errorf("session preempted during model switch: %w", err)
+			}
+		}
 		_ = o.store.Update(func(s *state.State) {
 			s.Switching = false
 			s.Status = "online"
@@ -686,14 +795,18 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		return err
 	}
 
+	switchedOK = true
 	_ = o.store.Update(func(s *state.State) {
 		s.Switching = false
 		s.Status = "online"
-		s.ActiveModel = targetModel
+		s.ActiveModel = primaryModel
 		s.ActiveModelSource = opt.Name
-		s.StageDetail = fmt.Sprintf("Model switched to %s", opt.Name)
+		s.ActiveContext = ctxLen
+		s.ContextNote = contextNote
+		s.StageDetail = fmt.Sprintf("Model switched to %s (num_ctx=%d)", opt.Name, ctxLen)
 	})
-	o.logger.Printf("[orchestrator] model switched to %s (alias %s)", opt.Name, targetModel)
+	o.logger.Printf("[orchestrator] model switched to %s (primary=%s, compat_alias=%s, num_ctx=%d)",
+		opt.Name, primaryModel, compatAlias, ctxLen)
 	return nil
 }
 
@@ -701,18 +814,24 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 // across active and inactive vault accounts while preserving:
 //   - the currently active session on the current shift account
 //   - any active or ready pre-provision session for the next shift
+//   - any session that currently has a live SSH tunnel process connected
 func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 	o.sweepMu.Lock()
 	defer o.sweepMu.Unlock()
 
 	st := o.store.Snapshot()
-	if st.Stage == state.StageInstallingModel {
+	if st.Stage == state.StageInstallingModel || st.Stage == state.StageLoadingVRAMTunnel || st.Switching {
 		return
 	}
 
 	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return
+	}
+
+	var activeSSHCmds []string
+	if o.activeSSHFn != nil {
+		activeSSHCmds = o.activeSSHFn()
 	}
 
 	o.preProvMu.Lock()
@@ -746,6 +865,11 @@ func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 					continue
 				}
 			}
+			if sessionHasActiveSSH(s, activeSSHCmds) {
+				o.logger.Printf("[orchestrator] orphan sweep: skipping endpoint=%s (name=%s) on %s — active SSH process detected",
+					s.Endpoint, s.Name, acc.Name)
+				continue
+			}
 
 			o.logger.Printf("[orchestrator] orphan sweep: unassigning session endpoint=%s (name=%s, hw=%s) on account %s",
 				s.Endpoint, s.Name, s.Hardware, acc.Name)
@@ -756,3 +880,19 @@ func (o *Orchestrator) sweepOrphans(ctx context.Context) {
 		}
 	}
 }
+
+func sessionHasActiveSSH(s colab.SessionInfo, activeSSHCmds []string) bool {
+	if len(activeSSHCmds) == 0 {
+		return false
+	}
+	for _, cmd := range activeSSHCmds {
+		if s.Endpoint != "" && strings.Contains(cmd, s.Endpoint) {
+			return true
+		}
+		if s.Name != "" && s.Name != "?" && s.Name != "[?]" && strings.Contains(cmd, s.Name) {
+			return true
+		}
+	}
+	return false
+}
+

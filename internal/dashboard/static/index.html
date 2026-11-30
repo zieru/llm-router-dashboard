@@ -660,6 +660,27 @@
 
       document.getElementById("switchingBanner").style.display = st.switching ? "block" : "none";
 
+      const switchBtn = document.getElementById("switchModelBtn");
+      if (switchBtn) {
+        const hasKey = apiKeyInput.value.trim() !== "";
+        switchBtn.disabled = !hasKey || stage !== 4 || !!st.switching || !st.session_name;
+        if (st.switching) {
+          switchBtn.textContent = "Switching...";
+        } else if (stage !== 4 || !st.session_name) {
+          switchBtn.textContent = "Switch Model (Offline)";
+        } else {
+          switchBtn.textContent = "Switch Model";
+        }
+      }
+      const modelMeta = document.getElementById("modelMeta");
+      if (modelMeta && st.context_note) {
+        modelMeta.textContent = (st.active_model_source || st.active_model || "") + " — " + st.context_note;
+        modelMeta.style.color = "#f59e0b";
+      } else if (modelMeta && st.active_context) {
+        modelMeta.textContent = `Active: ${st.active_model || "-"} (num_ctx=${st.active_context})`;
+        modelMeta.style.color = "var(--muted)";
+      }
+
       for (let i = 1; i <= 4; i++) {
         const el = document.getElementById(`stage-${i}`);
         el.classList.remove("active", "done");

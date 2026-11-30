@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -436,14 +437,54 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 	return nil
 }
 
+// CheckOllama verifies Ollama (port 11434) is alive inside the Colab session before
+// downloading any GGUF. If Ollama is down, it attempts a restart and polls up to 15s.
+func (c *Client) CheckOllama(ctx context.Context, acc vault.Account, sessionName, sshKeyPath string) error {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return err
+	}
+	if sshKeyPath == "" {
+		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
+	}
+	proxyOpt := fmt.Sprintf("ProxyCommand=%s", c.ProxyCommand(sessionName))
+	sshArgs := []string{
+		"-i", sshKeyPath,
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "ConnectTimeout=15",
+		"-o", proxyOpt,
+		"root@colab-runtime",
+		`if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then exit 0; fi; ` +
+			`nohup ollama serve >/root/.colab-router/ollama.log 2>&1 & ` +
+			`for i in $(seq 1 15); do if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then exit 0; fi; sleep 1; done; ` +
+			`echo "Ollama tidak jalan, sesi mungkin sekarat" >&2; exit 1`,
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if stdout, stderr, runErr := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); runErr != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(stdout)
+		}
+		if strings.Contains(msg, "Ollama tidak jalan") {
+			return errors.New("Ollama tidak jalan, sesi mungkin sekarat")
+		}
+		return fmt.Errorf("Ollama tidak jalan, sesi mungkin sekarat (%v: %s)", runErr, msg)
+	}
+	return nil
+}
+
 // SwitchModel downloads the selected GGUF (and optional mmproj) inside the running
-// Colab session, unloads the old model from VRAM, creates the new Ollama model
-// (with dual FROM lines for vision models), updates active_model, and loads it into VRAM.
+// Colab session, verifies file size, unloads the old model from VRAM, creates the
+// new Ollama model, tests inference, registers dual alias, and loads it into VRAM.
 func (c *Client) SwitchModel(
 	ctx context.Context,
 	acc vault.Account,
 	sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string,
 	modelContext int,
+	expectedSizeBytes int64,
 	timeout time.Duration,
 ) error {
 	env, err := c.AccountEnv(acc)
@@ -471,12 +512,25 @@ func (c *Client) SwitchModel(
 		"root@colab-runtime",
 	}
 
-	// Build a safe remote bash script to download, unload old VRAM, create, and load new VRAM.
+	// Build a safe remote bash script to download, verify size, unload old VRAM, create, test, and register alias.
 	var sb strings.Builder
 	sb.WriteString("set -euo pipefail; ")
 	sb.WriteString("mkdir -p /root/.colab-router/models; ")
 	sb.WriteString(fmt.Sprintf("MODEL_PATH=%q; ", "/root/.colab-router/models/"+filepath.Base(ggufFile)))
 	sb.WriteString(fmt.Sprintf("curl -fL -C - --retry 5 --retry-delay 3 -o \"$MODEL_PATH\" %q; ", ggufURL))
+	if expectedSizeBytes > 0 {
+		minBytes := expectedSizeBytes * 85 / 100
+		sb.WriteString(fmt.Sprintf(
+			"ACTUAL_SIZE=$(stat -c%%s \"$MODEL_PATH\" 2>/dev/null || wc -c < \"$MODEL_PATH\"); "+
+				"if [ \"$ACTUAL_SIZE\" -lt %d ]; then "+
+				"rm -f \"$MODEL_PATH\"; "+
+				"curl -fL --retry 3 --retry-delay 3 -o \"$MODEL_PATH\" %q; "+
+				"ACTUAL_SIZE=$(stat -c%%s \"$MODEL_PATH\" 2>/dev/null || wc -c < \"$MODEL_PATH\"); "+
+				"if [ \"$ACTUAL_SIZE\" -lt %d ]; then echo \"downloaded GGUF corrupt/incomplete ($ACTUAL_SIZE < %d bytes)\" >&2; exit 1; fi; "+
+				"fi; ",
+			minBytes, ggufURL, minBytes, minBytes,
+		))
+	}
 	if mmprojURL != "" && mmprojFile != "" {
 		sb.WriteString(fmt.Sprintf("MMPROJ_PATH=%q; ", "/root/.colab-router/models/"+filepath.Base(mmprojFile)))
 		sb.WriteString(fmt.Sprintf("curl -fL -C - --retry 5 --retry-delay 3 -o \"$MMPROJ_PATH\" %q; ", mmprojURL))
@@ -487,13 +541,23 @@ func (c *Client) SwitchModel(
 	if oldModel != "" {
 		sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"keep_alive\":0}' >/dev/null || true; ", oldModel))
 	}
-	sb.WriteString(fmt.Sprintf("ollama create %q -f /root/.colab-router/Modelfile.switch; ", targetModel))
+	restoreOld := ""
+	if oldModel != "" {
+		restoreOld = fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"\",\"keep_alive\":-1}' >/dev/null || true; ", oldModel)
+	}
+	sb.WriteString(fmt.Sprintf(
+		"if ! ollama create %q -f /root/.colab-router/Modelfile.switch; then %s exit 1; fi; ",
+		targetModel, restoreOld,
+	))
+	sb.WriteString(fmt.Sprintf(
+		"if ! curl -fsS --max-time 120 http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"hi\",\"stream\":false,\"keep_alive\":-1,\"options\":{\"num_predict\":1}}' >/dev/null; then %s exit 1; fi; ",
+		targetModel, restoreOld,
+	))
 	if extraAlias != "" && extraAlias != targetModel {
 		sb.WriteString(fmt.Sprintf("ollama cp %q %q || echo \"WARN: ollama cp %s -> %s failed (non-fatal)\" >&2; ", targetModel, extraAlias, targetModel, extraAlias))
 	}
 	sb.WriteString(fmt.Sprintf("printf '%%s' %q > /root/.colab-router/active_model; ", targetModel))
-	sb.WriteString(fmt.Sprintf("printf '%d' > /root/.colab-router/active_context; ", ctxLen))
-	sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"\",\"keep_alive\":-1}' >/dev/null || true", targetModel))
+	sb.WriteString(fmt.Sprintf("printf '%d' > /root/.colab-router/active_context", ctxLen))
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -608,3 +672,69 @@ func parseSessionsTable(raw string) []SessionInfo {
 	}
 	return sessions
 }
+
+// EnsureSessionMapping restores <sessionName> -> <endpoint> in ~/.config/colab-cli/sessions.json
+// when the CLI's local name mapping was cleared (e.g. "{}" after token rotation/restart).
+func (c *Client) EnsureSessionMapping(sessionName, endpoint string) error {
+	if sessionName == "" || endpoint == "" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.Getenv("HOME")
+	}
+	if home == "" {
+		return errors.New("cannot determine HOME for sessions.json")
+	}
+	return ensureSessionMappingInDir(filepath.Join(home, ".config", "colab-cli"), sessionName, endpoint)
+}
+
+func ensureSessionMappingInDir(configDir, sessionName, endpoint string) error {
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(configDir, "sessions.json")
+	data := make(map[string]any)
+	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		_ = json.Unmarshal(raw, &data)
+	}
+	if cur, ok := data[sessionName].(string); ok && cur == endpoint {
+		return nil
+	}
+	data[sessionName] = endpoint
+	encoded, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, encoded, 0o600)
+}
+
+// FindActiveSSHSessions scans /proc for live `colab ssh` or `ssh ... root@colab-runtime`
+// processes and returns the command lines so orphan sweep can skip any session with
+// an active SSH tunnel.
+func FindActiveSSHSessions() []string {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var cmdlines []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		cmd := strings.ReplaceAll(string(raw), "\x00", " ")
+		if (strings.Contains(cmd, "colab") && strings.Contains(cmd, "ssh")) ||
+			strings.Contains(cmd, "root@colab-runtime") {
+			cmdlines = append(cmdlines, cmd)
+		}
+	}
+	return cmdlines
+}
+

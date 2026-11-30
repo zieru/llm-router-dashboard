@@ -225,8 +225,13 @@ func (s *Server) handleModelSwitch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model does not fit Tesla T4 VRAM (15 GB)"})
 		return
 	}
-	if st := s.store.Snapshot(); st.Switching {
+	st := s.store.Snapshot()
+	if st.Switching {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "a model switch is already in progress"})
+		return
+	}
+	if st.SessionName == "" || st.Stage != state.StageOnline {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "tidak ada sesi aktif Stage 4 Online untuk ganti model"})
 		return
 	}
 

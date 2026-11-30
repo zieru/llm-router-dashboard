@@ -329,6 +329,7 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 		"",
 		"",
 		49152,
+		4_683_073_408,
 		time.Minute,
 	)
 	if err != nil {
@@ -347,6 +348,9 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 	if !strings.Contains(script, `PARAMETER num_ctx 49152`) {
 		t.Fatalf("missing num_ctx 49152 in script: %s", script)
 	}
+	if !strings.Contains(script, `ACTUAL_SIZE=`) {
+		t.Fatalf("missing download size verification in script: %s", script)
+	}
 	if !strings.Contains(script, `printf '49152' > /root/.colab-router/active_context`) {
 		t.Fatalf("missing active_context write in script: %s", script)
 	}
@@ -357,4 +361,23 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 		t.Fatalf("missing non-fatal dual alias ollama cp in script: %s", script)
 	}
 }
+
+func TestEnsureSessionMappingInDir(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSessionMappingInDir(dir, "colab_router_engine", "gpu-t4-s-abc"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"colab_router_engine": "gpu-t4-s-abc"`) {
+		t.Fatalf("unexpected sessions.json content: %s", string(raw))
+	}
+}
+
 

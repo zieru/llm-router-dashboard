@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,9 @@ type fakeBackend struct {
 	released         []string
 	stoppedEndpoints []string
 	lastSwitchCtx    int
+	switchCalls      int
+	checkOllamaErr   error
+	restoredMappings []string
 }
 
 func (f *fakeBackend) StopEndpoint(_ context.Context, acc vault.Account, endpoint string) error {
@@ -58,7 +62,17 @@ func (f *fakeBackend) ReleaseSession(_ context.Context, acc vault.Account, sessi
 	return nil
 }
 
-func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _, _ string, modelContext int, _ time.Duration) error {
+func (f *fakeBackend) CheckOllama(_ context.Context, _ vault.Account, _, _ string) error {
+	return f.checkOllamaErr
+}
+
+func (f *fakeBackend) EnsureSessionMapping(sessionName, endpoint string) error {
+	f.restoredMappings = append(f.restoredMappings, sessionName+"->"+endpoint)
+	return nil
+}
+
+func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _, _ string, modelContext int, _ int64, _ time.Duration) error {
+	f.switchCalls++
 	f.lastSwitchCtx = modelContext
 	return nil
 }
@@ -448,7 +462,12 @@ func TestOrchestrator_SwitchModelPausesAndResumesTunnel(t *testing.T) {
 	})
 
 	tun := &fakeTunnel{}
-	orch := New(cfg, store, &fakeBackend{}, tun, nil)
+	fb := &fakeBackend{
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{{Name: "colab_router_engine", Endpoint: "gpu-t4-s-live", Hardware: "T4"}}, nil
+		},
+	}
+	orch := New(cfg, store, fb, tun, nil)
 	opt := models.DefaultModelOption()
 
 	if err := orch.SwitchModel(context.Background(), opt); err != nil {
@@ -499,7 +518,11 @@ func TestOrchestrator_SwitchModelReloadsEnvContextAndCaps14B(t *testing.T) {
 		SetupTimeout: time.Minute,
 	}
 
-	fb := &fakeBackend{}
+	fb := &fakeBackend{
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{{Name: "colab_router_engine", Endpoint: "gpu-t4-s-live", Hardware: "T4"}}, nil
+		},
+	}
 	orch := New(cfg, store, fb, &fakeTunnel{}, nil)
 
 	// 7B (~4.68 GB) should pick up 49152 directly from .env without service restart.
@@ -527,5 +550,124 @@ func TestOrchestrator_SwitchModelReloadsEnvContextAndCaps14B(t *testing.T) {
 	if fb.lastSwitchCtx != 32768 {
 		t.Fatalf("14B SwitchModel got modelContext=%d, want 32768", fb.lastSwitchCtx)
 	}
+	st := store.Snapshot()
+	if st.ActiveModel != "deepseek-r1-distill-qwen-14b-heretic" {
+		t.Fatalf("expected dynamic ActiveModel=%q, got %q", "deepseek-r1-distill-qwen-14b-heretic", st.ActiveModel)
+	}
+	if st.ContextNote == "" || st.ActiveContext != 32768 {
+		t.Fatalf("expected ContextNote and ActiveContext=32768 for capped 14B, got note=%q ctx=%d", st.ContextNote, st.ActiveContext)
+	}
 }
+
+func TestOrchestrator_SwitchModelAbortsWhenOllamaDead(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	accDir := filepath.Join(vaultDir, "shift5")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{"access_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift5"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+
+	cfg := &config.Config{
+		VaultDir:     vaultDir,
+		ModelName:    "qwen3-vl-8b-uncensored",
+		ModelContext: 32768,
+		SetupTimeout: time.Minute,
+	}
+	fb := &fakeBackend{
+		checkOllamaErr: errors.New("Ollama tidak jalan, sesi mungkin sekarat"),
+		sessionsFn: func(_ vault.Account) ([]colab.SessionInfo, error) {
+			return []colab.SessionInfo{{Name: "colab_router_engine", Endpoint: "gpu-t4-s-live", Hardware: "T4"}}, nil
+		},
+	}
+	tun := &fakeTunnel{}
+	orch := New(cfg, store, fb, tun, nil)
+
+	err = orch.SwitchModel(context.Background(), models.ModelOption{
+		ID:        "deepseek-r1-distill-qwen-7b-heretic",
+		Name:      "DeepSeek-R1-Distill-Qwen-7B-heretic",
+		SizeBytes: 4_683_073_408,
+	})
+	if err == nil || !strings.Contains(err.Error(), "Ollama tidak jalan") {
+		t.Fatalf("expected Ollama error, got %v", err)
+	}
+	if fb.switchCalls != 0 {
+		t.Fatalf("expected SwitchModel NOT to download when Ollama is dead, got %d calls", fb.switchCalls)
+	}
+	st := store.Snapshot()
+	if st.Switching || st.Status != "online" {
+		t.Fatalf("expected Switching=false and Status=online after abort, got %+v", st)
+	}
+	if tun.paused != 1 || tun.resumed != 1 {
+		t.Fatalf("expected tunnel paused=1 resumed=1, got %d/%d", tun.paused, tun.resumed)
+	}
+}
+
+func TestOrchestrator_SweepOrphansSkipsActiveSSHSessions(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	for _, name := range []string{"shift1", "shift2"} {
+		accDir := filepath.Join(vaultDir, name)
+		if err := os.MkdirAll(accDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{"access_token":"tok"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift1"
+		s.SessionName = "colab_router_engine"
+		s.SessionEndpoint = "gpu-t4-active"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+
+	fb := &fakeBackend{
+		sessionsFn: func(acc vault.Account) ([]colab.SessionInfo, error) {
+			if acc.Name == "shift1" {
+				return []colab.SessionInfo{
+					{Name: "colab_router_engine", Endpoint: "gpu-t4-active", Hardware: "T4"},
+					{Name: "?", Endpoint: "gpu-t4-orphan", Hardware: "T4"},
+				}, nil
+			}
+			return []colab.SessionInfo{
+				{Name: "ssh_alive_session", Endpoint: "gpu-t4-ssh-alive", Hardware: "T4"},
+			}, nil
+		},
+	}
+
+	cfg := &config.Config{VaultDir: vaultDir}
+	orch := New(cfg, store, fb, nil, nil)
+	orch.activeSSHFn = func() []string {
+		return []string{"colab ssh --proxy-mode -s ssh_alive_session"}
+	}
+
+	orch.sweepOrphans(context.Background())
+
+	if len(fb.stoppedEndpoints) != 1 || fb.stoppedEndpoints[0] != "shift1:gpu-t4-orphan" {
+		t.Fatalf("expected only shift1:gpu-t4-orphan stopped (skipping active SSH), got %v", fb.stoppedEndpoints)
+	}
+}
+
 
