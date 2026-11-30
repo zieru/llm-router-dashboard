@@ -72,7 +72,7 @@ func main() {
 		cachePath = filepath.Join(filepath.Dir(cfg.StateFile), "models_cache.json")
 	}
 	modelMgr := models.NewManager(cachePath)
-	accountMgr := accounts.NewManager(cfg.VaultDir, cfg.KeyringPython)
+	accountMgr := accounts.NewManager(cfg.VaultDir, cfg.ColabCLIBin)
 
 	switch subcmd {
 	case "orchestrator":

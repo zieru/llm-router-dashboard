@@ -67,3 +67,32 @@ func TestOAuthManager_AuthURLAndExchangeAndSave(t *testing.T) {
 		t.Fatalf("expected mode 0600 on token.json, got %04o", info.Mode().Perm())
 	}
 }
+
+func TestOAuthManager_LoadClientConfigFromVenv(t *testing.T) {
+	venv := filepath.Join(t.TempDir(), ".venv")
+	binDir := filepath.Join(venv, "bin")
+	siteDir := filepath.Join(venv, "lib", "python3.14", "site-packages", "colab_cli")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	colabBin := filepath.Join(binDir, "colab")
+	if err := os.WriteFile(colabBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oauthJSON := `{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"test-secret"}}`
+	if err := os.WriteFile(filepath.Join(siteDir, "oauth_config.json"), []byte(oauthJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(t.TempDir(), colabBin)
+	cfg, err := mgr.loadClientConfig(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.ClientID != "123.apps.googleusercontent.com" || cfg.ClientSecret != "test-secret" {
+		t.Fatalf("unexpected client config: %+v", cfg)
+	}
+}

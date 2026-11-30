@@ -44,20 +44,20 @@ type ClientConfig struct {
 // Manager generates Colab OAuth URLs, exchanges single-use codes via direct POST,
 // and saves vault/<shiftN>/token.json (mode 0600).
 type Manager struct {
-	VaultDir      string
-	KeyringPython string
-	TokenURL      string
-	HTTPClient    *http.Client
-	ClientLoader  func(ctx context.Context) (ClientConfig, error)
+	VaultDir     string
+	ColabCLIBin  string
+	TokenURL     string
+	HTTPClient   *http.Client
+	ClientLoader func(ctx context.Context) (ClientConfig, error)
 }
 
 // NewManager creates an account OAuth manager.
-func NewManager(vaultDir, keyringPython string) *Manager {
+func NewManager(vaultDir, colabCLIBin string) *Manager {
 	m := &Manager{
-		VaultDir:      vaultDir,
-		KeyringPython: keyringPython,
-		TokenURL:      GoogleTokenEndpoint,
-		HTTPClient:    &http.Client{Timeout: 20 * time.Second},
+		VaultDir:    vaultDir,
+		ColabCLIBin: colabCLIBin,
+		TokenURL:    GoogleTokenEndpoint,
+		HTTPClient:  &http.Client{Timeout: 20 * time.Second},
 	}
 	m.ClientLoader = m.loadClientConfig
 	return m
@@ -237,36 +237,84 @@ func (m *Manager) loadClientConfig(ctx context.Context) (ClientConfig, error) {
 		return ClientConfig{ClientID: id, ClientSecret: sec}, nil
 	}
 
-	py := m.KeyringPython
-	if py == "" {
-		py = "/home/zieru/colab-router/.venv/bin/python"
-	}
+	venvs := m.candidateVenvs()
+	for _, venv := range venvs {
+		patterns := []string{
+			filepath.Join(venv, "lib", "python*", "site-packages", "colab_cli", "oauth_config.json"),
+			filepath.Join(venv, "lib64", "python*", "site-packages", "colab_cli", "oauth_config.json"),
+		}
+		for _, pat := range patterns {
+			matches, _ := filepath.Glob(pat)
+			for _, path := range matches {
+				if cfg, ok := parseOAuthConfigFile(path); ok {
+					return cfg, nil
+				}
+			}
+		}
 
-	// Inspect the installed google-colab-cli package in the virtualenv for its OAuth client config.
-	script := `
-import json, pathlib, re
-cfg = {}
-try:
-    import google_colab_cli
-    pkg = pathlib.Path(google_colab_cli.__file__).resolve().parent
-    for p in pkg.rglob("*"):
-        if p.is_file() and p.suffix in (".py", ".json"):
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            m_id = re.search(r'"?client_id"?\s*[:=]\s*"([^"]+apps\.googleusercontent\.com)"', txt)
-            m_sec = re.search(r'"?client_secret"?\s*[:=]\s*"([^"]+)"', txt)
-            if m_id and m_sec:
-                cfg = {"client_id": m_id.group(1), "client_secret": m_sec.group(1)}
-                break
-except Exception:
-    pass
-print(json.dumps(cfg))
-`
-	out, err := exec.CommandContext(ctx, py, "-c", script).Output()
-	if err == nil {
-		var cfg ClientConfig
-		if jErr := json.Unmarshal(out, &cfg); jErr == nil && cfg.ClientID != "" && cfg.ClientSecret != "" {
-			return cfg, nil
+		// Fallback: ask the venv's python where colab_cli is installed.
+		py := filepath.Join(venv, "bin", "python")
+		if _, err := os.Stat(py); err == nil {
+			out, err := exec.CommandContext(ctx, py, "-c",
+				"import colab_cli, pathlib; print(pathlib.Path(colab_cli.__file__).resolve().parent / 'oauth_config.json')").Output()
+			if err == nil {
+				if cfg, ok := parseOAuthConfigFile(strings.TrimSpace(string(out))); ok {
+					return cfg, nil
+				}
+			}
 		}
 	}
-	return ClientConfig{}, errors.New("could not load google-colab-cli OAuth client config (set COLAB_OAUTH_CLIENT_ID / COLAB_OAUTH_CLIENT_SECRET or check KEYRING_PYTHON)")
+
+	return ClientConfig{}, errors.New("could not load colab_cli/oauth_config.json (set COLAB_OAUTH_CLIENT_ID / COLAB_OAUTH_CLIENT_SECRET or check COLAB_CLI_BIN)")
+}
+
+func (m *Manager) candidateVenvs() []string {
+	var venvs []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			venvs = append(venvs, v)
+		}
+	}
+
+	if m.ColabCLIBin != "" {
+		binPath := m.ColabCLIBin
+		if !filepath.IsAbs(binPath) {
+			if resolved, err := exec.LookPath(binPath); err == nil {
+				binPath = resolved
+			}
+		}
+		if resolved, err := filepath.EvalSymlinks(binPath); err == nil {
+			binPath = resolved
+		}
+		// e.g. /home/zieru/colab-fleet/.venv/bin/colab -> /home/zieru/colab-fleet/.venv
+		add(filepath.Dir(filepath.Dir(binPath)))
+	}
+	add("/home/zieru/colab-fleet/.venv")
+	return venvs
+}
+
+func parseOAuthConfigFile(path string) (ClientConfig, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ClientConfig{}, false
+	}
+	var direct ClientConfig
+	if err := json.Unmarshal(raw, &direct); err == nil && direct.ClientID != "" && direct.ClientSecret != "" {
+		return direct, true
+	}
+	var nested struct {
+		Installed *ClientConfig `json:"installed"`
+		Web       *ClientConfig `json:"web"`
+	}
+	if err := json.Unmarshal(raw, &nested); err == nil {
+		if nested.Installed != nil && nested.Installed.ClientID != "" && nested.Installed.ClientSecret != "" {
+			return *nested.Installed, true
+		}
+		if nested.Web != nil && nested.Web.ClientID != "" && nested.Web.ClientSecret != "" {
+			return *nested.Web, true
+		}
+	}
+	return ClientConfig{}, false
 }
