@@ -71,7 +71,7 @@ Logs are written to `orchestrator.log` (and stdout), and state is persisted in `
 
 ### Nginx
 
-See [deploy/nginx.conf](deploy/nginx.conf) for exposing `llm.tsel.my.id/v1` (with `Bearer GDQ_API_KEY` authentication) and proxying the dashboard.
+See [deploy/nginx.conf](deploy/nginx.conf) for exposing `llm.tsel.my.id/v1` and proxying the dashboard. `nginx` only proxies requests to `127.0.0.1:18000` without checking tokens; Bearer authentication is handled by the gateway (and Control API) using `GDQ_API_KEY` configured in `.env`.
 
 ## Manual Controls & Control API (`127.0.0.1:18081`)
 

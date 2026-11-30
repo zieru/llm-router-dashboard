@@ -168,7 +168,7 @@ func TestReleaseSession_UsesStopWithSessionFlag(t *testing.T) {
 func TestProxyCommand(t *testing.T) {
 	c := NewClient("colab", t.TempDir())
 	got := c.ProxyCommand("colab_router_engine")
-	want := "colab ssh --proxy-mode colab_router_engine"
+	want := "colab ssh --proxy-mode -s colab_router_engine --identity /home/zieru/.ssh/id_ed25519 --colab-internal-mode proxy"
 	if got != want {
 		t.Fatalf("ProxyCommand = %q, want %q", got, want)
 	}

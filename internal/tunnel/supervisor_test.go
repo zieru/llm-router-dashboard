@@ -20,7 +20,8 @@ import (
 )
 
 func TestBuildSSHArgs_UsesExplicitIPv4AndProxyCommand(t *testing.T) {
-	args := BuildSSHArgs(18000, 8000, "colab ssh --proxy-mode colab_router_engine", "colab_router_engine")
+	proxyCmd := "colab ssh --proxy-mode -s colab_router_engine --identity /home/zieru/.ssh/id_ed25519 --colab-internal-mode proxy"
+	args := BuildSSHArgs(18000, 8000, proxyCmd, "colab_router_engine")
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "localhost") {
 		t.Fatalf("SSH args must never use localhost (IPv6 ::1 bug): %s", joined)
@@ -28,7 +29,7 @@ func TestBuildSSHArgs_UsesExplicitIPv4AndProxyCommand(t *testing.T) {
 	if !strings.Contains(joined, "127.0.0.1:18000:127.0.0.1:8000") {
 		t.Fatalf("missing explicit IPv4 forward in %s", joined)
 	}
-	if !strings.Contains(joined, "ProxyCommand=colab ssh --proxy-mode colab_router_engine") {
+	if !strings.Contains(joined, "ProxyCommand="+proxyCmd) {
 		t.Fatalf("missing ProxyCommand in %s", joined)
 	}
 }

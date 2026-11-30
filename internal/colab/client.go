@@ -133,7 +133,7 @@ func (c *Client) AccountEnv(acc vault.Account) ([]string, error) {
 
 // ProxyCommand returns the SSH ProxyCommand string using `colab ssh --proxy-mode`.
 func (c *Client) ProxyCommand(sessionName string) string {
-	return fmt.Sprintf("%s ssh --proxy-mode %s", c.bin, sessionName)
+	return fmt.Sprintf("%s ssh --proxy-mode -s %s --identity /home/zieru/.ssh/id_ed25519 --colab-internal-mode proxy", c.bin, sessionName)
 }
 
 // ProvisionT4 provisions a free Tesla T4 GPU session with the given session name.
