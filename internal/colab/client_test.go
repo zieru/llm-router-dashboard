@@ -257,3 +257,46 @@ func TestProxyCommand(t *testing.T) {
 		t.Fatalf("ProxyCommand = %q, want %q", got, want)
 	}
 }
+
+func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	acc := makeTestAccount(t)
+	runner := &fakeRunner{
+		fn: func(_ context.Context, _ fakeCall) (string, string, error) {
+			return "", "", nil
+		},
+	}
+	client := NewClientWithRunner("colab", "/opt/venv/bin/python", runner)
+	client.SetSSHKeyPath("/custom/id_ed25519")
+
+	if err := client.UploadAndSetup(context.Background(), acc, "colab_router_engine", "qwen3-vl-8b-uncensored", 10*time.Second); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var sshCalls, scpCalls int
+	for _, c := range runner.calls {
+		if c.name == "ssh" {
+			sshCalls++
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, "-i /custom/id_ed25519") {
+				t.Fatalf("ssh call missing -i /custom/id_ed25519: %s", joined)
+			}
+			if !strings.Contains(joined, "root@colab-runtime") {
+				t.Fatalf("ssh call missing root@colab-runtime target: %s", joined)
+			}
+		}
+		if c.name == "scp" {
+			scpCalls++
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, "-i /custom/id_ed25519") {
+				t.Fatalf("scp call missing -i /custom/id_ed25519: %s", joined)
+			}
+			if !strings.Contains(joined, "root@colab-runtime:/root/.colab-router/") {
+				t.Fatalf("scp call missing root@colab-runtime:/root/.colab-router/: %s", joined)
+			}
+		}
+	}
+	if sshCalls != 2 || scpCalls != 1 {
+		t.Fatalf("expected 2 ssh calls (mkdir + setup.sh) and 1 scp call, got ssh=%d scp=%d", sshCalls, scpCalls)
+	}
+}

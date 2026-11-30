@@ -54,12 +54,16 @@ func (execRunner) Run(ctx context.Context, env []string, dir string, name string
 	return outBuf.String(), errBuf.String(), err
 }
 
-const defaultKeyringPython = "/home/zieru/colab-router/.venv/bin/python"
+const (
+	defaultKeyringPython = "/home/zieru/colab-router/.venv/bin/python"
+	defaultSSHKeyPath    = "/home/zieru/.ssh/id_ed25519"
+)
 
 // Client wraps google-colab-cli (`colab`) and SSH/SCP operations for a specific vault account.
 type Client struct {
 	bin           string
 	keyringPython string
+	sshKeyPath    string
 	runner        Runner
 	deployMu      sync.Mutex
 }
@@ -75,7 +79,15 @@ func NewClient(bin, keyringPython string) *Client {
 	return &Client{
 		bin:           bin,
 		keyringPython: keyringPython,
+		sshKeyPath:    defaultSSHKeyPath,
 		runner:        execRunner{},
+	}
+}
+
+// SetSSHKeyPath overrides the SSH private key path used for remote commands.
+func (c *Client) SetSSHKeyPath(path string) {
+	if path != "" {
+		c.sshKeyPath = path
 	}
 }
 
@@ -310,8 +322,14 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 		return err
 	}
 
+	keyPath := c.sshKeyPath
+	if keyPath == "" {
+		keyPath = defaultSSHKeyPath
+	}
+
 	proxyOpt := fmt.Sprintf("ProxyCommand=%s", c.ProxyCommand(sessionName))
 	sshOpts := []string{
+		"-i", keyPath,
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=20",
@@ -323,14 +341,14 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 
 	// Create remote working directory.
 	mkdirArgs := append([]string{}, sshOpts...)
-	mkdirArgs = append(mkdirArgs, sessionName, "mkdir -p /root/.colab-router")
+	mkdirArgs = append(mkdirArgs, "root@colab-runtime", "mkdir -p /root/.colab-router")
 	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", mkdirArgs...); err != nil {
 		return fmt.Errorf("remote mkdir failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
 
 	// Upload gateway.py and setup.sh via scp over colab ssh --proxy-mode.
 	scpArgs := append([]string{}, sshOpts...)
-	scpArgs = append(scpArgs, gwPath, setupPath, sessionName+":/root/.colab-router/")
+	scpArgs = append(scpArgs, gwPath, setupPath, "root@colab-runtime:/root/.colab-router/")
 	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "scp", scpArgs...); err != nil {
 		return fmt.Errorf("scp payload failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
@@ -338,7 +356,7 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 	// Execute setup.sh inside the Colab VM.
 	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && MODEL_NAME=%q bash /root/.colab-router/setup.sh", modelName)
 	sshArgs := append([]string{}, sshOpts...)
-	sshArgs = append(sshArgs, sessionName, execCmd)
+	sshArgs = append(sshArgs, "root@colab-runtime", execCmd)
 	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); err != nil {
 		return fmt.Errorf("remote setup.sh failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}

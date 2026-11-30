@@ -67,6 +67,7 @@ func main() {
 	defer stop()
 
 	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.KeyringPython)
+	colabCli.SetSSHKeyPath(cfg.SSHKeyPath)
 	cachePath := "models_cache.json"
 	if cfg.StateFile != "" {
 		cachePath = filepath.Join(filepath.Dir(cfg.StateFile), "models_cache.json")
