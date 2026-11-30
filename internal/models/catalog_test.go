@@ -96,6 +96,7 @@ func TestBuiltinDeepSeekModelsInCatalogAndFindByID(t *testing.T) {
 	}
 
 	wantIDs := []string{
+		"deepseek-r1-distill-qwen-7b-heretic",
 		"deepseek-r1-distill-qwen-14b-heretic",
 		"deepseek-r1-distill-qwen-14b-abliterated",
 	}

@@ -144,7 +144,19 @@ func BuiltinModels() []ModelOption {
 	}
 	EvaluateT4(&abliterated)
 
-	return []ModelOption{DefaultModelOption(), heretic, abliterated}
+	heretic7B := ModelOption{
+		ID:        "deepseek-r1-distill-qwen-7b-heretic",
+		Name:      "DeepSeek-R1-Distill-Qwen-7B-heretic (Q4_K_M, text-only)",
+		Repo:      "saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic",
+		GGUFFile:  "DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf",
+		GGUFURL:   "https://huggingface.co/saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic/resolve/main/DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf",
+		Quant:     "Q4_K_M",
+		SizeBytes: 4_683_073_408,
+		Vision:    false,
+	}
+	EvaluateT4(&heretic7B)
+
+	return []ModelOption{DefaultModelOption(), heretic7B, heretic, abliterated}
 }
 
 func ensureBuiltins(cat Catalog) Catalog {
