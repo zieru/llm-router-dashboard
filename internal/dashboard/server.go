@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"io"
@@ -44,6 +45,7 @@ type GPUStatus struct {
 type AccountView struct {
 	Index        int       `json:"index"`
 	Name         string    `json:"name"`
+	Email        string    `json:"email,omitempty"`
 	TokenPresent bool      `json:"token_present"`
 	Mode         string    `json:"mode,omitempty"`
 	Active       bool      `json:"active"`
@@ -146,6 +148,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	allAccounts, _, _ := vault.Discover(s.cfg.VaultDir, 0)
 	now := time.Now().UTC()
+	authorized := s.isAuthorized(r)
 
 	accountViews := make([]AccountView, 0, len(allAccounts))
 	for _, acc := range allAccounts {
@@ -156,6 +159,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Mode:         acc.Mode,
 			Active:       acc.Name == st.CurrentAccountName && st.SessionName != "",
 			Trying:       acc.Name == st.TryingAccountName && st.Stage == state.StageWaitingForGPU,
+		}
+		if authorized {
+			email := vault.ResolveEmail(r.Context(), acc, "")
+			if email == "" {
+				email = "-"
+			}
+			av.Email = email
 		}
 		if f := st.AccountFailures[acc.Name]; f != nil {
 			av.Failures = f.Failures
@@ -468,4 +478,16 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	if s.cfg.APIKey == "" {
+		return false
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	token := strings.TrimPrefix(auth, "Bearer ")
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.APIKey)) == 1
 }

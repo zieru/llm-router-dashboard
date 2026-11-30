@@ -272,6 +272,7 @@
       <h1>Colab LLM Router Dashboard</h1>
       <div class="controls">
         <input id="apiKey" type="password" placeholder="GDQ_API_KEY (Bearer)" />
+        <button type="button" class="secondary" id="logoutBtn" onclick="logout()">Logout</button>
         <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
       </div>
     </header>
@@ -387,6 +388,7 @@
           <tr>
             <th>Index</th>
             <th>Account</th>
+            <th id="emailColHead" style="display:none;">Email</th>
             <th>Token</th>
             <th>Status</th>
             <th>Failures / Backoff</th>
@@ -450,6 +452,14 @@
       localStorage.setItem("gdq_api_key", apiKeyInput.value.trim());
     });
 
+    function logout() {
+      localStorage.removeItem("gdq_api_key");
+      apiKeyInput.value = "";
+      refresh();
+      refreshLogs(false);
+      showToast("Logged out (API key cleared from browser)");
+    }
+
     let pendingShiftIndex = null;
     let currentOAuthURL = "";
 
@@ -472,7 +482,9 @@
 
     async function refresh() {
       try {
-        const res = await fetch("/api/status");
+        const key = apiKeyInput.value.trim();
+        const opts = key ? { headers: { "Authorization": "Bearer " + key } } : {};
+        const res = await fetch("/api/status", opts);
         if (!res.ok) return;
         const d = await res.json();
         render(d);
@@ -651,6 +663,12 @@
       document.getElementById("tokTodayIn").textContent = fmtNum(usage.today_in);
       document.getElementById("tokTodayOut").textContent = fmtNum(usage.today_out);
 
+      const hasKey = apiKeyInput.value.trim() !== "";
+      const emailHead = document.getElementById("emailColHead");
+      if (emailHead) {
+        emailHead.style.display = hasKey ? "" : "none";
+      }
+
       const tbody = document.getElementById("accountsBody");
       tbody.innerHTML = "";
       (d.accounts || []).forEach(acc => {
@@ -665,10 +683,12 @@
         const backoff = acc.failures > 0
           ? `${acc.failures} fail(s)${acc.next_retry_in ? " · retry in " + acc.next_retry_in : ""}`
           : "0";
+        const emailCell = hasKey ? `<td>${acc.email || "-"}</td>` : "";
 
         tr.innerHTML = `
           <td>${acc.index}</td>
           <td><strong>${acc.name}</strong></td>
+          ${emailCell}
           <td>${tokenBadge}</td>
           <td>${statusBadge}</td>
           <td>${backoff}</td>

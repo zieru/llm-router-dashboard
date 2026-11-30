@@ -22,7 +22,7 @@ func TestDashboard_StatusAndHTML(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(vaultDir, "acc1"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(vaultDir, "acc1", "token.json"), []byte(`{}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(vaultDir, "acc1", "token.json"), []byte(`{"account":"acc1@example.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(vaultDir, "acc2_missing"), 0o700); err != nil {
@@ -63,6 +63,7 @@ func TestDashboard_StatusAndHTML(t *testing.T) {
 		PublicEndpointURL: fakeGW.URL + "/v1",
 		ShiftMaxHours:     3.5,
 		ModelName:         "qwen3-vl-8b-heretic",
+		APIKey:            "test-secret",
 	}
 
 	srv := NewServer(cfg, store, nil)
@@ -74,7 +75,7 @@ func TestDashboard_StatusAndHTML(t *testing.T) {
 		t.Fatalf("expected dashboard HTML, got code=%d", rec.Code)
 	}
 
-	// Test GET /api/status
+	// Test GET /api/status without auth -> email must NOT be leaked
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 	if rec.Code != http.StatusOK {
@@ -89,5 +90,20 @@ func TestDashboard_StatusAndHTML(t *testing.T) {
 	}
 	if len(payload.Accounts) != 2 || !payload.Accounts[0].TokenPresent || payload.Accounts[1].TokenPresent {
 		t.Fatalf("unexpected accounts view: %+v", payload.Accounts)
+	}
+	if payload.Accounts[0].Email != "" {
+		t.Fatalf("expected email to be omitted when unauthenticated, got %q", payload.Accounts[0].Email)
+	}
+
+	// Test GET /api/status with Bearer auth -> email must be included
+	authReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	authReq.Header.Set("Authorization", "Bearer test-secret")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, authReq)
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Accounts[0].Email != "acc1@example.com" || payload.Accounts[1].Email != "-" {
+		t.Fatalf("expected authenticated emails [acc1@example.com, -], got %+v", payload.Accounts)
 	}
 }
