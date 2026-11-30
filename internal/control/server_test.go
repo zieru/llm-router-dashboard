@@ -3,9 +3,13 @@ package control
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zieru/llm-router-dashboard/internal/models"
@@ -75,5 +79,51 @@ func TestControlAPI_AuthAndEndpoints(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || ctrl.shiftCalled != 1 || ctrl.shiftIdx != 2 {
 		t.Fatalf("expected /api/shift 200 with index 2, got %d / %d / %d", rec.Code, ctrl.shiftCalled, ctrl.shiftIdx)
+	}
+}
+
+func TestControlAPI_Logs(t *testing.T) {
+	dir := t.TempDir()
+	store, err := state.NewStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sb strings.Builder
+	for i := 1; i <= 200; i++ {
+		sb.WriteString(fmt.Sprintf("line %d\n", i))
+	}
+	logPath := filepath.Join(dir, "orchestrator.log")
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer("secret-key", store, &mockController{}, nil)
+	srv.SetLogPath(logPath)
+
+	// Unauthenticated -> 401
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/logs", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// Authenticated -> 200 with last 150 lines (line 51..200)
+	req := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/logs, got %d", rec.Code)
+	}
+	var payload struct {
+		OK    bool     `json:"ok"`
+		Lines []string `json:"lines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.OK || len(payload.Lines) != 150 || payload.Lines[0] != "line 51" || payload.Lines[149] != "line 200" {
+		t.Fatalf("unexpected logs tail: ok=%v len=%d first=%q last=%q", payload.OK, len(payload.Lines), payload.Lines[0], payload.Lines[len(payload.Lines)-1])
 	}
 }

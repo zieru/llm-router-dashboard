@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/zieru/llm-router-dashboard/internal/accounts"
@@ -27,6 +29,7 @@ type Server struct {
 	controller Controller
 	modelMgr   *models.Manager
 	accountMgr *accounts.Manager
+	logPath    string
 	logger     *log.Logger
 	mux        *http.ServeMux
 }
@@ -40,12 +43,14 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 		apiKey:     apiKey,
 		store:      store,
 		controller: controller,
+		logPath:    "orchestrator.log",
 		logger:     logger,
 		mux:        http.NewServeMux(),
 	}
 	s.mux.HandleFunc("/api/health", s.withAuth(s.handleHealth))
 	s.mux.HandleFunc("/api/trigger", s.withAuth(s.handleTrigger))
 	s.mux.HandleFunc("/api/shift", s.withAuth(s.handleShift))
+	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
 	s.mux.HandleFunc("/api/models/switch", s.withAuth(s.handleModelSwitch))
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.withAuth(s.handleOAuthURL))
 	s.mux.HandleFunc("/api/accounts/add", s.withAuth(s.handleAddAccount))
@@ -60,6 +65,13 @@ func (s *Server) SetModelManager(m *models.Manager) {
 // SetAccountManager attaches the Colab OAuth account manager.
 func (s *Server) SetAccountManager(a *accounts.Manager) {
 	s.accountMgr = a
+}
+
+// SetLogPath sets the orchestrator log file path served by GET /api/logs.
+func (s *Server) SetLogPath(path string) {
+	if path != "" {
+		s.logPath = path
+	}
 }
 
 // Handler returns the http.Handler for the Control API.
@@ -233,6 +245,52 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		"account": acc,
 		"message": "Account " + acc.Name + " added to vault",
 	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	limit := 150
+	if raw := r.URL.Query().Get("lines"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	lines, err := readTailLines(s.logPath, limit)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": []string{}})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"lines": lines,
+	})
+}
+
+func readTailLines(path string, maxLines int) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimRight(string(raw), "\r\n")
+	if text == "" {
+		return []string{}, nil
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return lines, nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

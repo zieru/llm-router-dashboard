@@ -396,6 +396,15 @@
         <tbody id="accountsBody"></tbody>
       </table>
     </section>
+
+    <!-- Orchestrator Log -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Orchestrator Log (last 150 lines)</h2>
+        <button class="secondary" id="refreshLogsBtn" onclick="refreshLogs(true)">Refresh</button>
+      </div>
+      <pre id="logOutput" style="margin:0;background:#0b0f17;border:1px solid var(--border);border-radius:8px;padding:12px;max-height:320px;overflow:auto;font-size:0.78rem;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text);">Enter GDQ_API_KEY above to view orchestrator logs.</pre>
+    </section>
   </div>
 
   <!-- Shift Confirmation Dialog -->
@@ -812,9 +821,43 @@
       }
     }
 
+    async function refreshLogs(manual = false) {
+      const outEl = document.getElementById("logOutput");
+      if (!apiKeyInput.value.trim()) {
+        if (manual) {
+          getAuthHeaders();
+        }
+        outEl.textContent = "Please enter GDQ_API_KEY first to view orchestrator logs.";
+        return;
+      }
+      const headers = getAuthHeaders();
+      if (!headers) return;
+
+      try {
+        const res = await fetch("/api/logs", { method: "GET", headers });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (manual) {
+            showToast(data.error || "Failed to load logs", true);
+          }
+          outEl.textContent = data.error || "Failed to load logs";
+          return;
+        }
+        const lines = data.lines || [];
+        outEl.textContent = lines.length > 0 ? lines.join("\n") : "(log is empty)";
+        outEl.scrollTop = outEl.scrollHeight;
+      } catch (e) {
+        if (manual) {
+          showToast("Failed to load logs", true);
+        }
+      }
+    }
+
     refresh();
     loadModelsCatalog();
+    refreshLogs(false);
     setInterval(refresh, 5000);
+    setInterval(() => refreshLogs(false), 15000);
   </script>
 </body>
 </html>

@@ -81,6 +81,7 @@ func main() {
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
+		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -107,6 +108,7 @@ func main() {
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
+		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
 		dashSrv := dashboard.NewServer(cfg, store, logger)
 
 		var wg sync.WaitGroup
