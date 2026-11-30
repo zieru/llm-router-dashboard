@@ -143,7 +143,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st = s.store.Snapshot()
 	}
 
-	allAccounts, _, _ := vault.Discover(s.cfg.VaultDir, s.cfg.AccountCount)
+	allAccounts, _, _ := vault.Discover(s.cfg.VaultDir, 0)
 	now := time.Now().UTC()
 
 	accountViews := make([]AccountView, 0, len(allAccounts))

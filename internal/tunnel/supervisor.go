@@ -149,7 +149,7 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		s.mu.Lock()
 	}
 
-	_, activeAccounts, err := vault.Discover(s.cfg.VaultDir, s.cfg.AccountCount)
+	_, activeAccounts, err := vault.Discover(s.cfg.VaultDir, 0)
 	if err != nil {
 		s.logger.Printf("[tunnel] vault discovery error: %v", err)
 		return

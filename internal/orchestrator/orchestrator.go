@@ -144,7 +144,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 }
 
 func (o *Orchestrator) step(ctx context.Context) error {
-	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return err
 	}
@@ -322,7 +322,7 @@ func (o *Orchestrator) rotateShift(ctx context.Context, accounts []vault.Account
 }
 
 func (o *Orchestrator) handleManualShift(ctx context.Context, accountIndex int) error {
-	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return err
 	}
@@ -496,7 +496,7 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 		return
 	}
 
-	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return
 	}
@@ -550,7 +550,7 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		return errors.New("no active Colab session ready for model switch")
 	}
 
-	_, accounts, err := vault.Discover(o.cfg.VaultDir, o.cfg.AccountCount)
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
 	if err != nil {
 		return err
 	}

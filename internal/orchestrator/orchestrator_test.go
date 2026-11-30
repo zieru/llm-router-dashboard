@@ -262,3 +262,25 @@ func TestOrchestrator_VerifyAdoptedSession(t *testing.T) {
 		t.Fatalf("expected live session to be adopted, got %+v", store.Snapshot())
 	}
 }
+
+func TestOrchestrator_DynamicVaultDiscovery(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "shift1", "shift2", "shift3")
+	cfg.AccountCount = 3 // Even if .env had ACCOUNT_COUNT=3, newly added shift4 must work
+
+	// Dynamically add shift4 while orchestrator is running
+	shift4Dir := filepath.Join(cfg.VaultDir, "shift4")
+	if err := os.MkdirAll(shift4Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shift4Dir, "token.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orch := New(cfg, store, &fakeBackend{}, &fakeTunnel{}, nil)
+	if err := orch.handleManualShift(context.Background(), 3); err != nil {
+		t.Fatalf("expected manual shift to newly added shift4 (index 3) to succeed, got: %v", err)
+	}
+	if store.Snapshot().CurrentAccountName != "shift4" {
+		t.Fatalf("expected CurrentAccountName=shift4, got %q", store.Snapshot().CurrentAccountName)
+	}
+}
