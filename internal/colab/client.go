@@ -221,9 +221,17 @@ func (c *Client) ProvisionT4(ctx context.Context, acc vault.Account, sessionName
 					return s, nil
 				}
 			}
-			// Otherwise stop existing sessions to free a slot, then retry once.
+			// Otherwise stop existing GPU/T4 sessions (never CPU) to free a slot, then retry once.
 			for _, s := range sessions {
-				if s.Name != "" {
+				if !IsGPUSession(s) {
+					continue
+				}
+				if s.Endpoint != "" {
+					if _, _, stopErr := c.runner.Run(ctx, env, "", c.bin, "stop", "--endpoint", s.Endpoint); stopErr == nil {
+						continue
+					}
+				}
+				if s.Name != "" && s.Name != "?" {
 					_, _, _ = c.runner.Run(ctx, env, "", c.bin, "stop", "--session", s.Name)
 				}
 			}
@@ -327,6 +335,39 @@ func (c *Client) ReleaseSession(ctx context.Context, acc vault.Account, sessionN
 		return fmt.Errorf("colab stop --session %s failed: %w (%s %s)", sessionName, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
 	return nil
+}
+
+// IsGPUSession returns true if the session is a Tesla T4 / GPU runtime (never CPU).
+func IsGPUSession(s SessionInfo) bool {
+	return strings.Contains(strings.ToUpper(s.Hardware), "T4") || strings.EqualFold(s.Variant, "GPU")
+}
+
+// StopEndpoint unassigns a Colab runtime by its endpoint ID (e.g. gpu-t4-s-...),
+// falling back to --session if --endpoint is not supported by the CLI version.
+func (c *Client) StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error {
+	if endpoint == "" {
+		return errors.New("empty endpoint ID")
+	}
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return err
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := c.runner.Run(stopCtx, env, "", c.bin, "stop", "--endpoint", endpoint)
+	if err == nil {
+		return nil
+	}
+	combined := strings.ToLower(stdout + " " + stderr)
+	if strings.Contains(combined, "no such option") || strings.Contains(combined, "unrecognized") {
+		stdout2, stderr2, err2 := c.runner.Run(stopCtx, env, "", c.bin, "stop", "--session", endpoint)
+		if err2 == nil {
+			return nil
+		}
+		return fmt.Errorf("colab stop %s failed: %w (%s %s)", endpoint, err2, strings.TrimSpace(stdout2), strings.TrimSpace(stderr2))
+	}
+	return fmt.Errorf("colab stop --endpoint %s failed: %w (%s %s)", endpoint, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 }
 
 // UploadAndSetup uploads gateway.py and setup.sh to the Colab session and executes setup.sh.

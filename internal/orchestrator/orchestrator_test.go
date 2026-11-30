@@ -15,10 +15,16 @@ import (
 )
 
 type fakeBackend struct {
-	provisionFn func(acc vault.Account) (colab.SessionInfo, error)
-	sessionsFn  func(acc vault.Account) ([]colab.SessionInfo, error)
-	setupErr    error
-	released    []string
+	provisionFn      func(acc vault.Account) (colab.SessionInfo, error)
+	sessionsFn       func(acc vault.Account) ([]colab.SessionInfo, error)
+	setupErr         error
+	released         []string
+	stoppedEndpoints []string
+}
+
+func (f *fakeBackend) StopEndpoint(_ context.Context, acc vault.Account, endpoint string) error {
+	f.stoppedEndpoints = append(f.stoppedEndpoints, acc.Name+":"+endpoint)
+	return nil
 }
 
 func (f *fakeBackend) ListSessions(_ context.Context, acc vault.Account) ([]colab.SessionInfo, error) {
@@ -356,5 +362,62 @@ func TestOrchestrator_StaleShiftRequestExpires(t *testing.T) {
 	}
 	if len(backend.released) != 0 {
 		t.Fatalf("expected stale request NOT to release session, got %v", backend.released)
+	}
+}
+
+func TestOrchestrator_SweepOrphans(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "shift1", "shift2", "shift3")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift1"
+		s.SessionName = "colab_router_engine"
+		s.SessionEndpoint = "gpu-t4-active"
+		s.Stage = state.StageOnline
+		s.PreProvision = &state.PreProvisionInfo{
+			AccountIndex: 2,
+			AccountName:  "shift3",
+			SessionName:  "colab_router_engine",
+			Status:       "ready",
+			Ready:        true,
+		}
+	})
+
+	backend := &fakeBackend{
+		sessionsFn: func(acc vault.Account) ([]colab.SessionInfo, error) {
+			switch acc.Name {
+			case "shift1":
+				return []colab.SessionInfo{
+					{Name: "colab_router_engine", Endpoint: "gpu-t4-active", Hardware: "T4", Variant: "GPU"},
+					{Name: "?", Endpoint: "gpu-t4-orphan1", Hardware: "T4", Variant: "GPU"},
+					{Name: "my_notebook", Endpoint: "cpu-user-nb", Hardware: "CPU", Variant: "CPU"},
+				}, nil
+			case "shift2":
+				return []colab.SessionInfo{
+					{Name: "colab_router_engine", Endpoint: "gpu-t4-stale2", Hardware: "T4", Variant: "GPU"},
+					{Name: "nb2", Endpoint: "cpu-nb2", Hardware: "CPU", Variant: "CPU"},
+				}, nil
+			case "shift3":
+				return []colab.SessionInfo{
+					{Name: "colab_router_engine", Endpoint: "gpu-t4-preprov", Hardware: "T4", Variant: "GPU"},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+	orch.sweepOrphans(context.Background())
+
+	want := map[string]bool{
+		"shift1:gpu-t4-orphan1": true,
+		"shift2:gpu-t4-stale2":  true,
+	}
+	if len(backend.stoppedEndpoints) != len(want) {
+		t.Fatalf("stoppedEndpoints = %v, want %v", backend.stoppedEndpoints, want)
+	}
+	for _, got := range backend.stoppedEndpoints {
+		if !want[got] {
+			t.Fatalf("unexpected stopped endpoint: %q (all=%v)", got, backend.stoppedEndpoints)
+		}
 	}
 }

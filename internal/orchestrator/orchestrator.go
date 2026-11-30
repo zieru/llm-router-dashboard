@@ -22,6 +22,7 @@ type ColabBackend interface {
 	ListSessions(ctx context.Context, acc vault.Account) ([]colab.SessionInfo, error)
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
+	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
 	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
 }
 
@@ -45,6 +46,7 @@ type Orchestrator struct {
 	shiftCh          chan shiftRequest
 	verifyRetryDelay time.Duration
 
+	sweepMu       sync.Mutex
 	preProvMu     sync.Mutex
 	preProvActive bool
 }
@@ -145,6 +147,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 		o.cfg.ShiftMaxHours, o.cfg.PreProvisionBeforeHrs, o.cfg.SessionName)
 
 	o.verifyAdoptedSession(ctx)
+	o.sweepOrphans(ctx)
 
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -429,6 +432,9 @@ func (o *Orchestrator) provisionWithFallback(ctx context.Context, accounts []vau
 		if err != nil {
 			o.recordProvisionFailure(acc.Name, err)
 			o.logger.Printf("[orchestrator] provision failed for %s: %v", acc.Name, err)
+			if errors.Is(err, colab.ErrTooManySessions) {
+				o.sweepOrphans(ctx)
+			}
 			continue
 		}
 
@@ -660,4 +666,65 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 	})
 	o.logger.Printf("[orchestrator] model switched to %s (alias %s)", opt.Name, targetModel)
 	return nil
+}
+
+// sweepOrphans unassigns orphaned/stale T4/GPU sessions (by endpoint ID) across
+// active and inactive vault accounts while preserving:
+//   - any CPU/TPU sessions (user's interactive UI notebooks)
+//   - the currently active session on the current shift account
+//   - any active or ready pre-provision session for the next shift
+func (o *Orchestrator) sweepOrphans(ctx context.Context) {
+	o.sweepMu.Lock()
+	defer o.sweepMu.Unlock()
+
+	st := o.store.Snapshot()
+	if st.Stage == state.StageInstallingModel {
+		return
+	}
+
+	_, accounts, err := vault.Discover(o.cfg.VaultDir, 0)
+	if err != nil {
+		return
+	}
+
+	o.preProvMu.Lock()
+	preProvRunning := o.preProvActive
+	o.preProvMu.Unlock()
+
+	for _, acc := range accounts {
+		if ctx.Err() != nil {
+			return
+		}
+		// Never sweep an account currently running or holding a pre-provision session.
+		if st.PreProvision != nil && acc.Name == st.PreProvision.AccountName &&
+			(preProvRunning || st.PreProvision.Status == "provisioning" || st.PreProvision.Ready) {
+			continue
+		}
+
+		sessions, listErr := o.backend.ListSessions(ctx, acc)
+		if listErr != nil {
+			continue
+		}
+
+		for _, s := range sessions {
+			if !colab.IsGPUSession(s) || s.Endpoint == "" {
+				continue
+			}
+			if acc.Name == st.CurrentAccountName {
+				if st.SessionEndpoint != "" && s.Endpoint == st.SessionEndpoint {
+					continue
+				}
+				if st.SessionEndpoint == "" && st.SessionName != "" && s.Name == st.SessionName {
+					continue
+				}
+			}
+
+			o.logger.Printf("[orchestrator] orphan sweep: unassigning GPU session endpoint=%s (name=%s) on account %s",
+				s.Endpoint, s.Name, acc.Name)
+			if stopErr := o.backend.StopEndpoint(ctx, acc, s.Endpoint); stopErr != nil {
+				o.logger.Printf("[orchestrator] orphan sweep failed for endpoint=%s on %s: %v",
+					s.Endpoint, acc.Name, stopErr)
+			}
+		}
+	}
 }

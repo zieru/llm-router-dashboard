@@ -184,7 +184,7 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	acc := makeTestAccount(t)
 	newAttempts := 0
-	var stopArgs []string
+	var stopArgs [][]string
 	runner := &fakeRunner{
 		fn: func(_ context.Context, c fakeCall) (string, string, error) {
 			if c.name != "colab" {
@@ -199,11 +199,11 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 				return "created", "", nil
 			case "sessions":
 				if len(stopArgs) == 0 {
-					return "[old_session] cpu-s-123 | Hardware: CPU | Shape: Standard | Variant: CPU\n", "", nil
+					return "[notebook] cpu-s-123 | Hardware: CPU | Shape: Standard | Variant: CPU\n[?] gpu-t4-s-old | Hardware: T4 | Shape: Standard | Variant: GPU\n", "", nil
 				}
 				return "[colab_router_engine] gpu-t4-s-euw4b0-2tj7oqpm0fbp6 | Hardware: T4 | Shape: Standard | Variant: GPU\n", "", nil
 			case "stop":
-				stopArgs = c.args
+				stopArgs = append(stopArgs, c.args)
 				return "stopped", "", nil
 			}
 			return "", "", nil
@@ -215,9 +215,9 @@ func TestProvisionT4_TooManySessionsStopsAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected retry after stop to succeed, got %v", err)
 	}
-	wantStop := []string{"stop", "--session", "old_session"}
-	if !reflect.DeepEqual(stopArgs, wantStop) || newAttempts != 2 {
-		t.Fatalf("expected stopArgs=%v and newAttempts=2, got stopArgs=%v newAttempts=%d", wantStop, stopArgs, newAttempts)
+	wantStop := []string{"stop", "--endpoint", "gpu-t4-s-old"}
+	if len(stopArgs) != 1 || !reflect.DeepEqual(stopArgs[0], wantStop) || newAttempts != 2 {
+		t.Fatalf("expected 1 GPU stop=%v and newAttempts=2, got stopArgs=%v newAttempts=%d", wantStop, stopArgs, newAttempts)
 	}
 	if info.Name != "colab_router_engine" {
 		t.Fatalf("unexpected session info: %+v", info)
