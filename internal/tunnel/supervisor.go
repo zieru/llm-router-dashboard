@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/zieru/llm-router-dashboard/internal/colab"
@@ -26,12 +27,13 @@ type Starter func(ctx context.Context, acc vault.Account, sessionName string) (T
 
 // Supervisor manages the SSH port-forward tunnel and its 1-minute health probe.
 type Supervisor struct {
-	cfg        *config.Config
-	store      *state.Store
-	colabCli   *colab.Client
-	logger     *log.Logger
-	httpClient *http.Client
-	starter    Starter
+	cfg             *config.Config
+	store           *state.Store
+	colabCli        *colab.Client
+	logger          *log.Logger
+	httpClient      *http.Client
+	starter         Starter
+	restartCooldown time.Duration
 
 	mu             sync.Mutex
 	activeAccount  string
@@ -48,10 +50,11 @@ func NewSupervisor(cfg *config.Config, store *state.Store, colabCli *colab.Clien
 		logger = log.Default()
 	}
 	s := &Supervisor{
-		cfg:      cfg,
-		store:    store,
-		colabCli: colabCli,
-		logger:   logger,
+		cfg:             cfg,
+		store:           store,
+		colabCli:        colabCli,
+		logger:          logger,
+		restartCooldown: 5 * time.Second,
 		httpClient: &http.Client{
 			Timeout: 8 * time.Second,
 		},
@@ -126,7 +129,17 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		s.logger.Printf("[tunnel] forced tunnel restart for %s/%s", st.CurrentAccountName, st.SessionName)
 	}
 
-	s.stopCurrentLocked()
+	if s.stopCurrentLocked() && s.restartCooldown > 0 {
+		s.logger.Printf("[tunnel] waiting %s for previous SSH session to close", s.restartCooldown)
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			return
+		case <-time.After(s.restartCooldown):
+		}
+		s.mu.Lock()
+	}
 
 	_, activeAccounts, err := vault.Discover(s.cfg.VaultDir, s.cfg.AccountCount)
 	if err != nil {
@@ -196,7 +209,9 @@ func (s *Supervisor) probeAndHeal(ctx context.Context) {
 		return
 	}
 	resp, err := s.httpClient.Do(req)
-	ok := err == nil && resp != nil && resp.StatusCode == http.StatusOK
+	// Any HTTP response (e.g. 200 OK or 401 Unauthorized) proves the SSH tunnel
+	// is alive and the gateway is listening; only transport errors are failures.
+	ok := err == nil && resp != nil
 	if resp != nil {
 		resp.Body.Close()
 	}
@@ -235,7 +250,8 @@ func (s *Supervisor) stopCurrent() {
 	s.stopCurrentLocked()
 }
 
-func (s *Supervisor) stopCurrentLocked() {
+func (s *Supervisor) stopCurrentLocked() bool {
+	hadProc := s.proc != nil || s.procCancel != nil
 	if s.procCancel != nil {
 		s.procCancel()
 		s.procCancel = nil
@@ -244,19 +260,43 @@ func (s *Supervisor) stopCurrentLocked() {
 		_ = s.proc.Stop()
 		s.proc = nil
 	}
+	return hadProc
 }
 
 type osTunnelProc struct {
-	cmd *exec.Cmd
+	cmd      *exec.Cmd
+	waitOnce sync.Once
+	waitErr  error
+	done     chan struct{}
+}
+
+func newOSTunnelProc(cmd *exec.Cmd) *osTunnelProc {
+	return &osTunnelProc{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
 }
 
 func (p *osTunnelProc) Wait() error {
-	return p.cmd.Wait()
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+		close(p.done)
+	})
+	return p.waitErr
 }
 
 func (p *osTunnelProc) Stop() error {
 	if p.cmd.Process != nil {
-		return p.cmd.Process.Kill()
+		// Kill the entire process group so child `colab ssh --proxy-mode` also exits.
+		if pgid, err := syscall.Getpgid(p.cmd.Process.Pid); err == nil && pgid > 0 {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		} else {
+			_ = p.cmd.Process.Kill()
+		}
+	}
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
 	}
 	return nil
 }
@@ -286,10 +326,11 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	args := BuildSSHArgs(s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, s.colabCli.ProxyCommand(sessionName), sessionName)
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	s.logger.Printf("[tunnel] started SSH tunnel 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
 		s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
-	return &osTunnelProc{cmd: cmd}, nil
+	return newOSTunnelProc(cmd), nil
 }

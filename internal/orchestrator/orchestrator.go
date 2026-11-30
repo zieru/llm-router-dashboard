@@ -471,12 +471,15 @@ func (o *Orchestrator) checkLocalGateway(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	if o.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.cfg.APIKey)
+	}
 	resp, err := o.httpCli.Do(req)
 	if err != nil {
 		return false
 	}
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized
 }
 
 func findAccountByName(accounts []vault.Account, name string) (vault.Account, bool) {
