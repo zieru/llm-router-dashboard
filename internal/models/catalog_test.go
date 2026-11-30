@@ -79,3 +79,51 @@ func TestCatalog_FlaggingAndCache(t *testing.T) {
 		t.Fatalf("expected refresh fetch (hits=2), got %d", hits.Load())
 	}
 }
+
+func TestBuiltinDeepSeekModelsInCatalogAndFindByID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(filepath.Join(t.TempDir(), "models_cache.json"))
+	mgr.hfBaseURL = srv.URL
+
+	cat, err := mgr.GetCatalog(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantIDs := []string{
+		"deepseek-r1-distill-qwen-14b-heretic",
+		"deepseek-r1-distill-qwen-14b-abliterated",
+	}
+	for _, id := range wantIDs {
+		opt, ok := mgr.FindByID(context.Background(), id)
+		if !ok {
+			t.Fatalf("FindByID(%q) = false, want true", id)
+		}
+		if !opt.FitsT4 || opt.Flag != "cocok T4" {
+			t.Fatalf("%s should be cocok T4, got fits=%v flag=%q est_vram=%.1f", id, opt.FitsT4, opt.Flag, opt.EstVRAMGB)
+		}
+		if opt.Vision || opt.MMProjFile != "" || opt.MMProjURL != "" {
+			t.Fatalf("%s should be text-only (no vision/mmproj), got vision=%v mmproj=%q", id, opt.Vision, opt.MMProjFile)
+		}
+		if opt.Quant != "Q4_K_M" {
+			t.Fatalf("%s quant = %q, want Q4_K_M", id, opt.Quant)
+		}
+
+		foundInCat := false
+		for _, m := range cat.Models {
+			if m.ID == id {
+				foundInCat = true
+				break
+			}
+		}
+		if !foundInCat {
+			t.Fatalf("%s missing from GetCatalog output", id)
+		}
+	}
+}
+

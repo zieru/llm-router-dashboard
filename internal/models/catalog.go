@@ -79,7 +79,7 @@ func (m *Manager) GetCatalog(ctx context.Context, forceRefresh bool) (Catalog, e
 	if !forceRefresh {
 		if cached, ok := m.loadCache(); ok {
 			if time.Since(cached.FetchedAt) < m.ttl && len(cached.Models) > 0 {
-				return cached, nil
+				return ensureBuiltins(cached), nil
 			}
 		}
 	}
@@ -88,21 +88,22 @@ func (m *Manager) GetCatalog(ctx context.Context, forceRefresh bool) (Catalog, e
 	if err != nil {
 		// Fall back to stale cache if HF is unreachable.
 		if cached, ok := m.loadCache(); ok && len(cached.Models) > 0 {
-			return cached, nil
+			return ensureBuiltins(cached), nil
 		}
-		// Return at least the built-in default model so dashboard still works offline.
-		def := DefaultModelOption()
-		return Catalog{FetchedAt: time.Now().UTC(), Models: []ModelOption{def}}, err
+		// Return at least the built-in models so dashboard still works offline.
+		return Catalog{FetchedAt: time.Now().UTC(), Models: BuiltinModels()}, err
 	}
 
 	_ = m.saveCache(cat)
 	return cat, nil
 }
 
-// FindByID looks up a model option in the cached catalog (or returns default if matching).
+// FindByID looks up a model option in built-in models or the cached catalog.
 func (m *Manager) FindByID(ctx context.Context, id string) (ModelOption, bool) {
-	if id == DefaultModelID {
-		return DefaultModelOption(), true
+	for _, opt := range BuiltinModels() {
+		if opt.ID == id || opt.Name == id {
+			return opt, true
+		}
 	}
 	cat, err := m.GetCatalog(ctx, false)
 	if err != nil && len(cat.Models) == 0 {
@@ -114,6 +115,54 @@ func (m *Manager) FindByID(ctx context.Context, id string) (ModelOption, bool) {
 		}
 	}
 	return ModelOption{}, false
+}
+
+// BuiltinModels returns curated T4-compatible built-in models that are always
+// included in the catalog regardless of Hugging Face search ranking or cache age.
+func BuiltinModels() []ModelOption {
+	heretic := ModelOption{
+		ID:        "deepseek-r1-distill-qwen-14b-heretic",
+		Name:      "DeepSeek-R1-Distill-Qwen-14B-heretic (Q4_K_M, text-only)",
+		Repo:      "saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic",
+		GGUFFile:  "DeepSeek-R1-Distill-Qwen-14B-heretic-Q4_K_M.gguf",
+		GGUFURL:   "https://huggingface.co/saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic/resolve/main/DeepSeek-R1-Distill-Qwen-14B-heretic-Q4_K_M.gguf",
+		Quant:     "Q4_K_M",
+		SizeBytes: 8_988_110_144,
+		Vision:    false,
+	}
+	EvaluateT4(&heretic)
+
+	abliterated := ModelOption{
+		ID:        "deepseek-r1-distill-qwen-14b-abliterated",
+		Name:      "DeepSeek-R1-Distill-Qwen-14B-abliterated (Q4_K_M, text-only)",
+		Repo:      "mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF",
+		GGUFFile:  "DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf",
+		GGUFURL:   "https://huggingface.co/mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf",
+		Quant:     "Q4_K_M",
+		SizeBytes: 8_988_110_880,
+		Vision:    false,
+	}
+	EvaluateT4(&abliterated)
+
+	return []ModelOption{DefaultModelOption(), heretic, abliterated}
+}
+
+func ensureBuiltins(cat Catalog) Catalog {
+	builtins := BuiltinModels()
+	existing := make(map[string]bool, len(cat.Models))
+	for _, m := range cat.Models {
+		existing[m.ID] = true
+	}
+	var missing []ModelOption
+	for _, b := range builtins {
+		if !existing[b.ID] {
+			missing = append(missing, b)
+		}
+	}
+	if len(missing) > 0 {
+		cat.Models = append(missing, cat.Models...)
+	}
+	return cat
 }
 
 // DefaultModelOption returns the default Qwen3-VL-8B uncensored model option.
@@ -185,8 +234,11 @@ func (m *Manager) fetchFromHF(ctx context.Context) (Catalog, error) {
 		return Catalog{}, err
 	}
 
-	options := []ModelOption{DefaultModelOption()}
-	seen := map[string]bool{DefaultModelID: true}
+	options := BuiltinModels()
+	seen := make(map[string]bool, len(options))
+	for _, b := range options {
+		seen[b.ID] = true
+	}
 
 	for _, repo := range raw {
 		var mmprojFile string
