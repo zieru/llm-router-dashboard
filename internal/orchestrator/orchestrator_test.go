@@ -1,0 +1,212 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/zieru/llm-router-dashboard/internal/colab"
+	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/state"
+	"github.com/zieru/llm-router-dashboard/internal/vault"
+)
+
+type fakeBackend struct {
+	provisionFn func(acc vault.Account) (colab.SessionInfo, error)
+	setupErr    error
+	released    []string
+}
+
+func (f *fakeBackend) ProvisionT4(_ context.Context, acc vault.Account, sessionName string, _ time.Duration) (colab.SessionInfo, error) {
+	if f.provisionFn != nil {
+		return f.provisionFn(acc)
+	}
+	return colab.SessionInfo{
+		Name:     sessionName,
+		Hardware: "Tesla T4",
+		Shape:    "standard",
+		Variant:  "GPU",
+		State:    "running",
+	}, nil
+}
+
+func (f *fakeBackend) UploadAndSetup(_ context.Context, _ vault.Account, _, _ string, _ time.Duration) error {
+	return f.setupErr
+}
+
+func (f *fakeBackend) ReleaseSession(_ context.Context, acc vault.Account, sessionName string) error {
+	f.released = append(f.released, acc.Name+":"+sessionName)
+	return nil
+}
+
+type fakeTunnel struct {
+	restarts int
+}
+
+func (f *fakeTunnel) TriggerRestart() {
+	f.restarts++
+}
+
+func setupTestVault(t *testing.T, names ...string) (string, *state.Store, *config.Config) {
+	t.Helper()
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	for _, n := range names {
+		dir := filepath.Join(vaultDir, n)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "token.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		VaultDir:              vaultDir,
+		SessionName:           "colab_router_engine",
+		ModelName:             "qwen3-vl-8b-heretic",
+		ShiftMaxHours:         3.5,
+		PreProvisionBeforeHrs: 2.0,
+		ProvisionTimeout:      5 * time.Second,
+		SetupTimeout:          5 * time.Second,
+	}
+	return tmp, store, cfg
+}
+
+func TestOrchestrator_BackoffAndFallback(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1", "acc2")
+	backend := &fakeBackend{
+		provisionFn: func(acc vault.Account) (colab.SessionInfo, error) {
+			if acc.Name == "acc1" {
+				return colab.SessionInfo{}, colab.ErrServiceUnavailable
+			}
+			return colab.SessionInfo{Name: "colab_router_engine", Hardware: "Tesla T4", Variant: "GPU"}, nil
+		},
+	}
+	tun := &fakeTunnel{}
+	orch := New(cfg, store, backend, tun, nil)
+
+	if err := orch.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.Snapshot()
+	if st.CurrentAccountName != "acc2" {
+		t.Fatalf("expected fallback to acc2, got %q", st.CurrentAccountName)
+	}
+	if st.Stage != state.StageLoadingVRAMTunnel {
+		t.Fatalf("expected StageLoadingVRAMTunnel (3), got %d", st.Stage)
+	}
+	if st.AccountFailures["acc1"] == nil || st.AccountFailures["acc1"].Failures != 1 {
+		t.Fatalf("expected acc1 failure count 1, got %+v", st.AccountFailures["acc1"])
+	}
+	if tun.restarts != 1 {
+		t.Fatalf("expected tunnel restart, got %d", tun.restarts)
+	}
+}
+
+func TestOrchestrator_TriggerClaimDoesNotKillHealthySession(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+	})
+
+	orch := New(cfg, store, &fakeBackend{}, &fakeTunnel{}, nil)
+	if orch.TriggerClaim() {
+		t.Fatalf("expected TriggerClaim to return false when session is healthy")
+	}
+
+	// When waiting for GPU, TriggerClaim should clear backoff and return true.
+	_ = store.Update(func(s *state.State) {
+		s.Stage = state.StageWaitingForGPU
+		s.SessionName = ""
+		s.AccountFailures["acc1"] = &state.AccountFailure{
+			Failures:    2,
+			NextRetryAt: time.Now().Add(10 * time.Minute),
+		}
+	})
+	if !orch.TriggerClaim() {
+		t.Fatalf("expected TriggerClaim to return true when waiting for GPU")
+	}
+	if !store.Snapshot().AccountFailures["acc1"].NextRetryAt.IsZero() {
+		t.Fatalf("expected NextRetryAt to be cleared")
+	}
+}
+
+func TestOrchestrator_ManualShiftFallback(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1", "acc2")
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+	})
+
+	backend := &fakeBackend{
+		provisionFn: func(acc vault.Account) (colab.SessionInfo, error) {
+			if acc.Name == "acc2" {
+				return colab.SessionInfo{}, errors.New("Service Unavailable")
+			}
+			return colab.SessionInfo{Name: "colab_router_engine", Hardware: "Tesla T4", Variant: "GPU"}, nil
+		},
+	}
+	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+
+	// Request shift to acc2 (index 1), which fails and falls back to acc1 (index 0).
+	if err := orch.handleManualShift(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.released) == 0 || backend.released[0] != "acc1:colab_router_engine" {
+		t.Fatalf("expected old session to be released, got %v", backend.released)
+	}
+	if store.Snapshot().CurrentAccountName != "acc1" {
+		t.Fatalf("expected fallback to acc1, got %q", store.Snapshot().CurrentAccountName)
+	}
+}
+
+func TestOrchestrator_MakeBeforeBreakRotation(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "acc1", "acc2")
+	now := time.Now().UTC()
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.ShiftStart = now.Add(-4 * time.Hour) // past 3.5h
+		s.PreProvision = &state.PreProvisionInfo{
+			AccountIndex: 1,
+			AccountName:  "acc2",
+			SessionName:  "colab_router_engine",
+			Status:       "ready",
+			Ready:        true,
+		}
+	})
+
+	backend := &fakeBackend{}
+	tun := &fakeTunnel{}
+	orch := New(cfg, store, backend, tun, nil)
+
+	if err := orch.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.Snapshot()
+	if st.CurrentAccountName != "acc2" || st.TotalRotations != 1 {
+		t.Fatalf("expected make-before-break rotation to acc2 with TotalRotations=1, got %+v", st)
+	}
+	if tun.restarts != 1 {
+		t.Fatalf("expected tunnel restart on rotation, got %d", tun.restarts)
+	}
+	if len(backend.released) != 1 || backend.released[0] != "acc1:colab_router_engine" {
+		t.Fatalf("expected old session acc1 released, got %v", backend.released)
+	}
+}

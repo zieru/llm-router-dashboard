@@ -1,0 +1,7 @@
+.env
+/vault/
+state.json
+state.json.tmp
+orchestrator.log
+.colab-accounts/
+bin/

@@ -1,0 +1,93 @@
+package dashboard
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/state"
+)
+
+func TestDashboard_StatusAndHTML(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "acc1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "acc1", "token.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "acc2_missing"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-vl-8b-heretic"}]}`))
+		case "/ps":
+			_, _ = w.Write([]byte(`{"gpu_type":"Tesla T4","vram_used":"6.1 GiB / 15.0 GiB","model_in_vram":"qwen3-vl-8b-heretic","engine":"Ollama","context":32768}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fakeGW.Close()
+
+	u, _ := url.Parse(fakeGW.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "acc1"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+		s.ShiftStart = time.Now().UTC().Add(-1 * time.Hour)
+	})
+
+	cfg := &config.Config{
+		VaultDir:          vaultDir,
+		TunnelLocalPort:   port,
+		PublicEndpointURL: fakeGW.URL + "/v1",
+		ShiftMaxHours:     3.5,
+		ModelName:         "qwen3-vl-8b-heretic",
+	}
+
+	srv := NewServer(cfg, store, nil)
+
+	// Test GET /
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Colab LLM Router Dashboard") {
+		t.Fatalf("expected dashboard HTML, got code=%d", rec.Code)
+	}
+
+	// Test GET /api/status
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status, got %d", rec.Code)
+	}
+	var payload DashboardPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Gateway.Online || payload.GPU.GPUType != "Tesla T4" {
+		t.Fatalf("unexpected gateway/gpu status: %+v / %+v", payload.Gateway, payload.GPU)
+	}
+	if len(payload.Accounts) != 2 || !payload.Accounts[0].TokenPresent || payload.Accounts[1].TokenPresent {
+		t.Fatalf("unexpected accounts view: %+v", payload.Accounts)
+	}
+}

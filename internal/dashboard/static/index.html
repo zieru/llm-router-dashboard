@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Colab LLM Router Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #121826;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 24px 18px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    input[type="password"] {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 0.875rem;
+      width: 220px;
+    }
+    button {
+      background: #1d4ed8;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #1f2937; border: 1px solid #374151; }
+    button.warn { background: #b45309; }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 18px;
+    }
+
+    /* 4-Stage Pipeline */
+    .stages {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    @media (max-width: 780px) {
+      .stages { grid-template-columns: 1fr; }
+    }
+    .stage {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      background: #0e1420;
+      opacity: 0.55;
+    }
+    .stage.done {
+      opacity: 0.9;
+      border-color: rgba(34, 197, 94, 0.4);
+    }
+    .stage.active {
+      opacity: 1;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+    }
+    .stage.online.active {
+      border-color: var(--green);
+      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.25);
+    }
+    .stage-title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .stage-desc {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .stage-meta {
+      margin-top: 8px;
+      font-size: 0.78rem;
+      color: var(--accent);
+    }
+
+    /* Shift Progress */
+    .shift-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.9rem;
+      margin-bottom: 8px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      background: #1f2937;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #22c55e);
+      width: 0%;
+      transition: width 0.3s ease;
+    }
+
+    /* Cards Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 0.95rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .kv {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 5px 0;
+      border-bottom: 1px solid rgba(31, 41, 55, 0.6);
+      font-size: 0.86rem;
+    }
+    .kv:last-child { border-bottom: none; }
+    .k { color: var(--muted); }
+    .v { font-weight: 600; text-align: right; word-break: break-all; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.15); color: var(--green); }
+    .badge.off { background: rgba(239, 68, 68, 0.15); color: var(--red); }
+    .badge.warn { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
+    .badge.info { background: rgba(56, 189, 248, 0.15); color: var(--accent); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1f2937;
+      border: 1px solid #374151;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      display: none;
+      z-index: 50;
+    }
+
+    dialog {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid #374151;
+      border-radius: 12px;
+      padding: 20px;
+      max-width: 440px;
+    }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.7);
+    }
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Colab LLM Router Dashboard</h1>
+      <div class="controls">
+        <input id="apiKey" type="password" placeholder="GDQ_API_KEY (Bearer)" />
+        <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
+      </div>
+    </header>
+
+    <!-- 4-Stage Pipeline -->
+    <section class="panel">
+      <div class="stages" id="stages">
+        <div class="stage" id="stage-1">
+          <div class="stage-title">(1) Waiting for GPU</div>
+          <div class="stage-desc">No live session; orchestrator retrying free Tesla T4.</div>
+          <div class="stage-meta" id="stage-1-meta"></div>
+        </div>
+        <div class="stage" id="stage-2">
+          <div class="stage-title">(2) Installing model</div>
+          <div class="stage-desc">T4 session ready; installing Ollama &amp; Qwen3-VL-8B.</div>
+          <div class="stage-meta" id="stage-2-meta"></div>
+        </div>
+        <div class="stage" id="stage-3">
+          <div class="stage-title">(3) Loading VRAM + tunnel</div>
+          <div class="stage-desc">Model in Ollama; loading VRAM and activating SSH tunnel.</div>
+          <div class="stage-meta" id="stage-3-meta"></div>
+        </div>
+        <div class="stage online" id="stage-4">
+          <div class="stage-title">(4) Online</div>
+          <div class="stage-desc">Public endpoint responds to /v1/models.</div>
+          <div class="stage-meta" id="stage-4-meta"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Shift Progress -->
+    <section class="panel">
+      <div class="shift-row">
+        <span id="shiftElapsed">Shift running for 0h 0m</span>
+        <span id="shiftRemaining">Auto-rotation in 3h 30m</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="shiftProgress"></div>
+      </div>
+    </section>
+
+    <!-- Cards -->
+    <section class="grid">
+      <div class="card">
+        <h2>Gateway <span class="badge off" id="gwBadge">Offline</span></h2>
+        <div class="kv"><span class="k">Active Model</span><span class="v" id="gwModel">-</span></div>
+        <div class="kv"><span class="k">Endpoint URL</span><span class="v" id="gwURL">-</span></div>
+        <div class="kv"><span class="k">Last Checked</span><span class="v" id="gwChecked">-</span></div>
+      </div>
+
+      <div class="card">
+        <h2>GPU (/ps)</h2>
+        <div class="kv"><span class="k">GPU Type</span><span class="v" id="gpuType">-</span></div>
+        <div class="kv"><span class="k">VRAM Used</span><span class="v" id="gpuVRAM">-</span></div>
+        <div class="kv"><span class="k">Model in VRAM</span><span class="v" id="gpuModel">-</span></div>
+        <div class="kv"><span class="k">Engine</span><span class="v" id="gpuEngine">-</span></div>
+        <div class="kv"><span class="k">Context</span><span class="v" id="gpuCtx">-</span></div>
+      </div>
+
+      <div class="card">
+        <h2>Orchestrator</h2>
+        <div class="kv"><span class="k">Status</span><span class="v" id="orchStatus">-</span></div>
+        <div class="kv"><span class="k">Active Shift</span><span class="v" id="orchAccount">-</span></div>
+        <div class="kv"><span class="k">Shift Start</span><span class="v" id="orchStart">-</span></div>
+        <div class="kv"><span class="k">Total Rotations</span><span class="v" id="orchRotations">0</span></div>
+        <div class="kv"><span class="k">Consecutive Failures</span><span class="v" id="orchConsecFail">0</span></div>
+        <div class="kv"><span class="k">Provision Failures</span><span class="v" id="orchProvFail">0</span></div>
+      </div>
+
+      <div class="card">
+        <h2>Colab Session</h2>
+        <div class="kv"><span class="k">Session Name</span><span class="v" id="sessName">-</span></div>
+        <div class="kv"><span class="k">Hardware</span><span class="v" id="sessHW">-</span></div>
+        <div class="kv"><span class="k">Shape</span><span class="v" id="sessShape">-</span></div>
+        <div class="kv"><span class="k">Variant</span><span class="v" id="sessVariant">-</span></div>
+      </div>
+    </section>
+
+    <!-- Accounts in Vault -->
+    <section class="panel">
+      <h2 style="margin:0 0 12px;font-size:0.95rem;color:var(--muted);text-transform:uppercase;">Accounts in Vault</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Index</th>
+            <th>Account</th>
+            <th>Token</th>
+            <th>Status</th>
+            <th>Failures / Backoff</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="accountsBody"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <dialog id="shiftDialog">
+    <h3 style="margin-top:0;">Confirm Manual Shift Change</h3>
+    <p id="shiftDialogText" style="font-size:0.9rem;color:var(--muted);"></p>
+    <p style="font-size:0.85rem;color:var(--amber);font-weight:600;">
+      Warning: Switching releases the current Colab session and causes ~5-10 minutes of downtime while the new session boots.
+    </p>
+    <div class="dialog-actions">
+      <button class="secondary" onclick="closeShiftDialog()">Cancel</button>
+      <button class="warn" id="confirmShiftBtn" onclick="confirmShift()">Switch Shift</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const apiKeyInput = document.getElementById("apiKey");
+    apiKeyInput.value = localStorage.getItem("gdq_api_key") || "";
+    apiKeyInput.addEventListener("input", () => {
+      localStorage.setItem("gdq_api_key", apiKeyInput.value.trim());
+    });
+
+    let pendingShiftIndex = null;
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "#ef4444" : "#22c55e";
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 4500);
+    }
+
+    function fmtTime(iso) {
+      if (!iso || iso.startsWith("0001-")) return "-";
+      return new Date(iso).toLocaleString();
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) return;
+        const d = await res.json();
+        render(d);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function render(d) {
+      const st = d.state || {};
+      const stage = st.stage || 1;
+
+      for (let i = 1; i <= 4; i++) {
+        const el = document.getElementById(`stage-${i}`);
+        el.classList.remove("active", "done");
+        if (i < stage) el.classList.add("done");
+        if (i === stage) el.classList.add("active");
+        document.getElementById(`stage-${i}-meta`).textContent = "";
+      }
+
+      if (stage === 1) {
+        const trying = st.trying_account_name || "-";
+        const accFail = (d.accounts || []).find(a => a.name === trying);
+        const failCnt = accFail ? accFail.failures : (st.consecutive_failures || 0);
+        const nextIn = accFail && accFail.next_retry_in ? ` | next retry in ${accFail.next_retry_in}` : "";
+        document.getElementById("stage-1-meta").textContent = `Trying: ${trying} | failures: ${failCnt}${nextIn}`;
+      } else if (stage === 2) {
+        document.getElementById("stage-2-meta").textContent = st.stage_detail || "Installing model...";
+      } else if (stage === 3) {
+        document.getElementById("stage-3-meta").textContent = st.stage_detail || "Activating tunnel...";
+      } else if (stage === 4) {
+        document.getElementById("stage-4-meta").textContent = `Serving ${d.gateway.active_model || ""}`;
+      }
+
+      document.getElementById("shiftElapsed").textContent = `Shift running for ${d.shift_elapsed || "0h 0m"}`;
+      document.getElementById("shiftRemaining").textContent = `Auto-rotation in ${d.auto_rotation_in || "0h 0m"} (${d.shift_max_hours || 3.5}h limit)`;
+      document.getElementById("shiftProgress").style.width = `${Math.min(100, Math.max(0, d.shift_progress_pct || 0)).toFixed(1)}%`;
+
+      const gw = d.gateway || {};
+      const gwBadge = document.getElementById("gwBadge");
+      gwBadge.textContent = gw.online ? "Online" : "Offline";
+      gwBadge.className = `badge ${gw.online ? "ok" : "off"}`;
+      document.getElementById("gwModel").textContent = gw.active_model || "-";
+      document.getElementById("gwURL").textContent = gw.endpoint_url || "-";
+      document.getElementById("gwChecked").textContent = fmtTime(gw.last_checked);
+
+      const gpu = d.gpu || {};
+      document.getElementById("gpuType").textContent = gpu.gpu_type || "-";
+      document.getElementById("gpuVRAM").textContent = gpu.vram_used || "-";
+      document.getElementById("gpuModel").textContent = gpu.model_in_vram || "-";
+      document.getElementById("gpuEngine").textContent = gpu.engine || "-";
+      document.getElementById("gpuCtx").textContent = gpu.context || "-";
+
+      document.getElementById("orchStatus").textContent = st.status || "-";
+      document.getElementById("orchAccount").textContent = st.current_account_name || "-";
+      document.getElementById("orchStart").textContent = fmtTime(st.shift_start);
+      document.getElementById("orchRotations").textContent = st.total_rotations ?? 0;
+      document.getElementById("orchConsecFail").textContent = st.consecutive_failures ?? 0;
+      document.getElementById("orchProvFail").textContent = st.provision_failures ?? 0;
+
+      document.getElementById("sessName").textContent = st.session_name || "-";
+      document.getElementById("sessHW").textContent = st.hardware || (st.session_name ? "Tesla T4" : "-");
+      document.getElementById("sessShape").textContent = st.shape || "-";
+      document.getElementById("sessVariant").textContent = st.variant || "-";
+
+      const tbody = document.getElementById("accountsBody");
+      tbody.innerHTML = "";
+      (d.accounts || []).forEach(acc => {
+        const tr = document.createElement("tr");
+        const tokenBadge = acc.token_present
+          ? `<span class="badge ok">Present</span>`
+          : `<span class="badge off">Absent</span>`;
+        let statusBadge = `<span class="badge">Idle</span>`;
+        if (acc.active) statusBadge = `<span class="badge ok">Active Shift</span>`;
+        else if (acc.trying) statusBadge = `<span class="badge info">Trying</span>`;
+
+        const backoff = acc.failures > 0
+          ? `${acc.failures} fail(s)${acc.next_retry_in ? " · retry in " + acc.next_retry_in : ""}`
+          : "0";
+
+        tr.innerHTML = `
+          <td>${acc.index}</td>
+          <td><strong>${acc.name}</strong></td>
+          <td>${tokenBadge}</td>
+          <td>${statusBadge}</td>
+          <td>${backoff}</td>
+          <td>
+            <button class="secondary" ${!acc.token_present ? "disabled" : ""} onclick="openShiftDialog(${acc.index}, '${acc.name}')">
+              Switch to this shift
+            </button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function getAuthHeaders() {
+      const key = apiKeyInput.value.trim();
+      if (!key) {
+        showToast("Please enter GDQ_API_KEY first", true);
+        return null;
+      }
+      return {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + key
+      };
+    }
+
+    async function claimGPU() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const res = await fetch("/api/trigger", { method: "POST", headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "Trigger failed", true);
+        return;
+      }
+      showToast(data.message || "Triggered");
+      refresh();
+    }
+
+    function openShiftDialog(idx, name) {
+      pendingShiftIndex = idx;
+      document.getElementById("shiftDialogText").textContent =
+        `Switch active shift to account "${name}" (index ${idx})? If this account is usage-limited, the orchestrator will fall back to another account.`;
+      document.getElementById("shiftDialog").showModal();
+    }
+
+    function closeShiftDialog() {
+      pendingShiftIndex = null;
+      document.getElementById("shiftDialog").close();
+    }
+
+    async function confirmShift() {
+      if (pendingShiftIndex === null) return;
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const idx = pendingShiftIndex;
+      closeShiftDialog();
+      showToast(`Switching shift to account index ${idx}...`);
+      const res = await fetch("/api/shift", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ account_index: idx })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "Shift change failed", true);
+        return;
+      }
+      showToast(data.message || "Shift change initiated");
+      refresh();
+    }
+
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

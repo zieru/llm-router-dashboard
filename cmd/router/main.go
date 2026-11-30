@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/zieru/llm-router-dashboard/internal/colab"
+	"github.com/zieru/llm-router-dashboard/internal/config"
+	"github.com/zieru/llm-router-dashboard/internal/control"
+	"github.com/zieru/llm-router-dashboard/internal/dashboard"
+	"github.com/zieru/llm-router-dashboard/internal/orchestrator"
+	"github.com/zieru/llm-router-dashboard/internal/state"
+	"github.com/zieru/llm-router-dashboard/internal/tunnel"
+)
+
+func main() {
+	envFile := flag.String("env", ".env", "Path to .env file")
+	flag.Parse()
+
+	subcmd := "all"
+	if flag.NArg() > 0 {
+		subcmd = flag.Arg(0)
+	}
+
+	cfg, err := config.Load(*envFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+
+	logger, logClose := setupLogger(cfg.OrchestratorLog)
+	defer logClose()
+
+	store, err := state.NewStore(cfg.StateFile)
+	if err != nil {
+		logger.Fatalf("failed to initialize state store: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.ColabRuntimeDir)
+
+	switch subcmd {
+	case "orchestrator":
+		orch := orchestrator.New(cfg, store, colabCli, nil, logger)
+		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			orch.Run(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			serveHTTP(ctx, cfg.ControlAPIAddr, ctrlSrv.Handler(), logger, "control-api")
+		}()
+		wg.Wait()
+
+	case "tunnel":
+		sup := tunnel.NewSupervisor(cfg, store, colabCli, logger)
+		sup.Run(ctx)
+
+	case "dashboard":
+		dashSrv := dashboard.NewServer(cfg, store, logger)
+		serveHTTP(ctx, cfg.DashboardAddr, dashSrv.Handler(), logger, "dashboard")
+
+	case "all":
+		sup := tunnel.NewSupervisor(cfg, store, colabCli, logger)
+		orch := orchestrator.New(cfg, store, colabCli, sup, logger)
+		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
+		dashSrv := dashboard.NewServer(cfg, store, logger)
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			sup.Run(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			orch.Run(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			serveHTTP(ctx, cfg.ControlAPIAddr, ctrlSrv.Handler(), logger, "control-api")
+		}()
+		go func() {
+			defer wg.Done()
+			serveHTTP(ctx, cfg.DashboardAddr, dashSrv.Handler(), logger, "dashboard")
+		}()
+		wg.Wait()
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: all | orchestrator | tunnel | dashboard)\n", subcmd)
+		os.Exit(2)
+	}
+}
+
+func setupLogger(logPath string) (*log.Logger, func()) {
+	if logPath == "" {
+		return log.New(os.Stdout, "", log.LstdFlags), func() {}
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return log.New(os.Stdout, "", log.LstdFlags), func() {}
+	}
+	mw := io.MultiWriter(os.Stdout, f)
+	return log.New(mw, "", log.LstdFlags), func() { _ = f.Close() }
+}
+
+func serveHTTP(ctx context.Context, addr string, handler http.Handler, logger *log.Logger, name string) {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	logger.Printf("[%s] listening on http://%s", name, addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Printf("[%s] server error: %v", name, err)
+	}
+}

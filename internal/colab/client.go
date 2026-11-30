@@ -1,0 +1,418 @@
+package colab
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/zieru/llm-router-dashboard/internal/payload"
+	"github.com/zieru/llm-router-dashboard/internal/vault"
+)
+
+var (
+	ErrServiceUnavailable = errors.New("colab service unavailable / usage limit reached")
+	ErrTooManySessions    = errors.New("too many active colab sessions")
+)
+
+// SessionInfo describes a Colab runtime session.
+type SessionInfo struct {
+	Name     string `json:"name"`
+	Hardware string `json:"hardware"`
+	Shape    string `json:"shape"`
+	Variant  string `json:"variant"`
+	State    string `json:"state"`
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// Runner executes external commands (abstracted for unit testing).
+type Runner interface {
+	Run(ctx context.Context, env []string, dir string, name string, args ...string) (stdout string, stderr string, err error)
+}
+
+type execRunner struct{}
+
+func (execRunner) Run(ctx context.Context, env []string, dir string, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+// Client wraps google-colab-cli (`colab`) and SSH/SCP operations for a specific vault account.
+type Client struct {
+	bin        string
+	runtimeDir string
+	runner     Runner
+}
+
+// NewClient creates a Colab CLI client.
+func NewClient(bin, runtimeDir string) *Client {
+	if bin == "" {
+		bin = "colab"
+	}
+	if runtimeDir == "" {
+		runtimeDir = ".colab-accounts"
+	}
+	return &Client{
+		bin:        bin,
+		runtimeDir: runtimeDir,
+		runner:     execRunner{},
+	}
+}
+
+// NewClientWithRunner creates a Client with a custom command runner (for tests).
+func NewClientWithRunner(bin, runtimeDir string, runner Runner) *Client {
+	c := NewClient(bin, runtimeDir)
+	c.runner = runner
+	return c
+}
+
+// AccountEnv prepares an isolated HOME / XDG_CONFIG_HOME for the given account
+// with its token.json (mode 0600) so multiple accounts never collide.
+func (c *Client) AccountEnv(acc vault.Account) ([]string, error) {
+	accHome := filepath.Join(c.runtimeDir, acc.Name)
+	configDir := filepath.Join(accHome, ".config", "colab")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create colab config dir: %w", err)
+	}
+
+	if acc.TokenPath != "" {
+		data, err := os.ReadFile(acc.TokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("read account token %q: %w", acc.TokenPath, err)
+		}
+		dst := filepath.Join(configDir, "token.json")
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			return nil, fmt.Errorf("write isolated token %q: %w", dst, err)
+		}
+	}
+
+	absHome, err := filepath.Abs(accHome)
+	if err != nil {
+		absHome = accHome
+	}
+
+	env := os.Environ()
+	filtered := make([]string, 0, len(env)+4)
+	for _, e := range env {
+		if strings.HasPrefix(e, "HOME=") ||
+			strings.HasPrefix(e, "XDG_CONFIG_HOME=") ||
+			strings.HasPrefix(e, "COLAB_TOKEN_FILE=") {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	filtered = append(filtered,
+		"HOME="+absHome,
+		"XDG_CONFIG_HOME="+filepath.Join(absHome, ".config"),
+	)
+	if acc.TokenPath != "" {
+		if absTok, err := filepath.Abs(acc.TokenPath); err == nil {
+			filtered = append(filtered, "COLAB_TOKEN_FILE="+absTok)
+		} else {
+			filtered = append(filtered, "COLAB_TOKEN_FILE="+acc.TokenPath)
+		}
+	}
+	return filtered, nil
+}
+
+// ProxyCommand returns the SSH ProxyCommand string using `colab ssh --proxy-mode`.
+func (c *Client) ProxyCommand(sessionName string) string {
+	return fmt.Sprintf("%s ssh --proxy-mode %s", c.bin, sessionName)
+}
+
+// ProvisionT4 provisions a free Tesla T4 GPU session with the given session name.
+// It handles:
+//  1. "Service Unavailable" -> ErrServiceUnavailable
+//  2. Timeouts that still created a session -> adopts the orphaned GPU assignment
+//  3. "too many active sessions" -> cleans up stale sessions and retries once
+func (c *Client) ProvisionT4(ctx context.Context, acc vault.Account, sessionName string, timeout time.Duration) (SessionInfo, error) {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+
+	attempt := func() (SessionInfo, error) {
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		stdout, stderr, runErr := c.runner.Run(
+			runCtx, env, "",
+			c.bin, "new",
+			"--name", sessionName,
+			"--gpu", "T4",
+			"--variant", "GPU",
+		)
+		combined := stdout + "\n" + stderr
+
+		if runErr == nil {
+			return c.findOrDefaultSession(ctx, env, sessionName, combined), nil
+		}
+
+		if clsErr := classifyCLIError(combined); clsErr != nil {
+			return SessionInfo{}, fmt.Errorf("%w: %s", clsErr, strings.TrimSpace(combined))
+		}
+
+		// Handle timeout that still created an orphaned GPU session.
+		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runCtx.Err(), context.DeadlineExceeded) ||
+			strings.Contains(strings.ToLower(combined), "timeout") ||
+			strings.Contains(strings.ToLower(combined), "timed out") {
+			if adopted, ok := c.tryAdoptSession(ctx, env, sessionName); ok {
+				return adopted, nil
+			}
+		}
+
+		return SessionInfo{}, fmt.Errorf("colab new failed: %w (%s)", runErr, strings.TrimSpace(combined))
+	}
+
+	info, err := attempt()
+	if err == nil {
+		return info, nil
+	}
+
+	if errors.Is(err, ErrTooManySessions) {
+		sessions, listErr := c.listSessionsWithEnv(ctx, env)
+		if listErr == nil {
+			// If our target session already exists and is a GPU session, adopt it.
+			for _, s := range sessions {
+				if s.Name == sessionName && (strings.Contains(strings.ToUpper(s.Hardware), "T4") || strings.EqualFold(s.Variant, "GPU")) {
+					return s, nil
+				}
+			}
+			// Otherwise remove existing sessions to free a slot, then retry once.
+			for _, s := range sessions {
+				if s.Name != "" {
+					_, _, _ = c.runner.Run(ctx, env, "", c.bin, "rm", s.Name)
+				}
+			}
+			return attempt()
+		}
+	}
+
+	return SessionInfo{}, err
+}
+
+func (c *Client) tryAdoptSession(ctx context.Context, env []string, sessionName string) (SessionInfo, bool) {
+	sessions, err := c.listSessionsWithEnv(ctx, env)
+	if err != nil {
+		return SessionInfo{}, false
+	}
+	for _, s := range sessions {
+		if s.Name == sessionName {
+			return s, true
+		}
+	}
+	for _, s := range sessions {
+		if strings.Contains(strings.ToUpper(s.Hardware), "T4") || strings.EqualFold(s.Variant, "GPU") {
+			if s.Name == "" {
+				s.Name = sessionName
+			}
+			return s, true
+		}
+	}
+	return SessionInfo{}, false
+}
+
+func (c *Client) findOrDefaultSession(ctx context.Context, env []string, sessionName, _ string) SessionInfo {
+	if sessions, err := c.listSessionsWithEnv(ctx, env); err == nil {
+		for _, s := range sessions {
+			if s.Name == sessionName {
+				return s
+			}
+		}
+	}
+	return SessionInfo{
+		Name:     sessionName,
+		Hardware: "Tesla T4",
+		Shape:    "standard",
+		Variant:  "GPU",
+		State:    "running",
+	}
+}
+
+// ListSessions returns active Colab sessions for the account.
+func (c *Client) ListSessions(ctx context.Context, acc vault.Account) ([]SessionInfo, error) {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return nil, err
+	}
+	return c.listSessionsWithEnv(ctx, env)
+}
+
+func (c *Client) listSessionsWithEnv(ctx context.Context, env []string) ([]SessionInfo, error) {
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := c.runner.Run(listCtx, env, "", c.bin, "list", "--json")
+	if err == nil {
+		if parsed, ok := parseSessionsJSON(stdout); ok {
+			return parsed, nil
+		}
+	}
+
+	// Fallback to plain `colab list` without --json.
+	stdout2, stderr2, err2 := c.runner.Run(listCtx, env, "", c.bin, "list")
+	if err2 != nil {
+		return nil, fmt.Errorf("colab list failed: %w (%s %s)", err2, strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+	}
+	if parsed, ok := parseSessionsJSON(stdout2); ok {
+		return parsed, nil
+	}
+	return parseSessionsTable(stdout2), nil
+}
+
+// ReleaseSession deletes a Colab session for the given account.
+func (c *Client) ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return err
+	}
+	rmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stdout, stderr, err := c.runner.Run(rmCtx, env, "", c.bin, "rm", sessionName)
+	if err != nil {
+		return fmt.Errorf("colab rm %s failed: %w (%s %s)", sessionName, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// UploadAndSetup uploads gateway.py and setup.sh to the Colab session and executes setup.sh.
+func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error {
+	env, err := c.AccountEnv(acc)
+	if err != nil {
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "colab-payload-*")
+	if err != nil {
+		return fmt.Errorf("create temp payload dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	gwPath := filepath.Join(tmpDir, "gateway.py")
+	setupPath := filepath.Join(tmpDir, "setup.sh")
+	if err := os.WriteFile(gwPath, payload.GatewayScript, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(setupPath, payload.SetupScript, 0o755); err != nil {
+		return err
+	}
+
+	proxyOpt := fmt.Sprintf("ProxyCommand=%s", c.ProxyCommand(sessionName))
+	sshOpts := []string{
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "ConnectTimeout=20",
+		"-o", proxyOpt,
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Create remote working directory.
+	mkdirArgs := append([]string{}, sshOpts...)
+	mkdirArgs = append(mkdirArgs, sessionName, "mkdir -p /root/.colab-router")
+	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", mkdirArgs...); err != nil {
+		return fmt.Errorf("remote mkdir failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+
+	// Upload gateway.py and setup.sh via scp over colab ssh --proxy-mode.
+	scpArgs := append([]string{}, sshOpts...)
+	scpArgs = append(scpArgs, gwPath, setupPath, sessionName+":/root/.colab-router/")
+	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "scp", scpArgs...); err != nil {
+		return fmt.Errorf("scp payload failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+
+	// Execute setup.sh inside the Colab VM.
+	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && MODEL_NAME=%q bash /root/.colab-router/setup.sh", modelName)
+	sshArgs := append([]string{}, sshOpts...)
+	sshArgs = append(sshArgs, sessionName, execCmd)
+	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); err != nil {
+		return fmt.Errorf("remote setup.sh failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
+	}
+
+	return nil
+}
+
+func classifyCLIError(output string) error {
+	lower := strings.ToLower(output)
+	switch {
+	case strings.Contains(lower, "service unavailable"),
+		strings.Contains(lower, "usage limit"),
+		strings.Contains(lower, "cannot currently connect to a gpu"),
+		strings.Contains(lower, "no gpu"):
+		return ErrServiceUnavailable
+	case strings.Contains(lower, "too many active sessions"),
+		strings.Contains(lower, "too many sessions"):
+		return ErrTooManySessions
+	default:
+		return nil
+	}
+}
+
+func parseSessionsJSON(raw string) ([]SessionInfo, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (trimmed[0] != '[' && trimmed[0] != '{') {
+		return nil, false
+	}
+	var list []SessionInfo
+	if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
+		return list, true
+	}
+	var wrapper struct {
+		Sessions []SessionInfo `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wrapper); err == nil && wrapper.Sessions != nil {
+		return wrapper.Sessions, true
+	}
+	return nil, false
+}
+
+func parseSessionsTable(raw string) []SessionInfo {
+	var sessions []SessionInfo
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "NAME") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		info := SessionInfo{
+			Name:     fields[0],
+			Hardware: "Tesla T4",
+			Shape:    "standard",
+			Variant:  "GPU",
+			State:    "running",
+		}
+		for _, f := range fields[1:] {
+			uf := strings.ToUpper(f)
+			switch {
+			case strings.Contains(uf, "T4"):
+				info.Hardware = "Tesla T4"
+			case strings.EqualFold(f, "highmem") || strings.EqualFold(f, "standard"):
+				info.Shape = strings.ToLower(f)
+			case strings.EqualFold(f, "GPU") || strings.EqualFold(f, "CPU") || strings.EqualFold(f, "TPU"):
+				info.Variant = strings.ToUpper(f)
+			}
+		}
+		sessions = append(sessions, info)
+	}
+	return sessions
+}
