@@ -328,6 +328,7 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 		"model.gguf",
 		"",
 		"",
+		49152,
 		time.Minute,
 	)
 	if err != nil {
@@ -345,6 +346,9 @@ func TestSwitchModel_DualAliasCommand(t *testing.T) {
 	}
 	if !strings.Contains(script, `PARAMETER num_ctx 49152`) {
 		t.Fatalf("missing num_ctx 49152 in script: %s", script)
+	}
+	if !strings.Contains(script, `printf '49152' > /root/.colab-router/active_context`) {
+		t.Fatalf("missing active_context write in script: %s", script)
 	}
 	if !strings.Contains(script, `ollama create "qwen3-vl-8b-uncensored" -f /root/.colab-router/Modelfile.switch`) {
 		t.Fatalf("missing primary ollama create in script: %s", script)

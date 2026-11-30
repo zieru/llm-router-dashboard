@@ -443,6 +443,7 @@ func (c *Client) SwitchModel(
 	ctx context.Context,
 	acc vault.Account,
 	sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string,
+	modelContext int,
 	timeout time.Duration,
 ) error {
 	env, err := c.AccountEnv(acc)
@@ -452,7 +453,10 @@ func (c *Client) SwitchModel(
 	if sshKeyPath == "" {
 		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
 	}
-	ctxLen := c.modelContext
+	ctxLen := modelContext
+	if ctxLen <= 0 {
+		ctxLen = c.modelContext
+	}
 	if ctxLen <= 0 {
 		ctxLen = defaultModelContext
 	}
@@ -488,6 +492,7 @@ func (c *Client) SwitchModel(
 		sb.WriteString(fmt.Sprintf("ollama cp %q %q || echo \"WARN: ollama cp %s -> %s failed (non-fatal)\" >&2; ", targetModel, extraAlias, targetModel, extraAlias))
 	}
 	sb.WriteString(fmt.Sprintf("printf '%%s' %q > /root/.colab-router/active_model; ", targetModel))
+	sb.WriteString(fmt.Sprintf("printf '%d' > /root/.colab-router/active_context; ", ctxLen))
 	sb.WriteString(fmt.Sprintf("curl -fsS http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' -d '{\"model\":%q,\"prompt\":\"\",\"keep_alive\":-1}' >/dev/null || true", targetModel))
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)

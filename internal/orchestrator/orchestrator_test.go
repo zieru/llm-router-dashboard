@@ -21,6 +21,7 @@ type fakeBackend struct {
 	setupErr         error
 	released         []string
 	stoppedEndpoints []string
+	lastSwitchCtx    int
 }
 
 func (f *fakeBackend) StopEndpoint(_ context.Context, acc vault.Account, endpoint string) error {
@@ -57,7 +58,8 @@ func (f *fakeBackend) ReleaseSession(_ context.Context, acc vault.Account, sessi
 	return nil
 }
 
-func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _, _ string, _ time.Duration) error {
+func (f *fakeBackend) SwitchModel(_ context.Context, _ vault.Account, _, _, _, _, _, _, _, _, _ string, modelContext int, _ time.Duration) error {
+	f.lastSwitchCtx = modelContext
 	return nil
 }
 
@@ -459,3 +461,71 @@ func TestOrchestrator_SwitchModelPausesAndResumesTunnel(t *testing.T) {
 		t.Fatalf("expected Switching=false and Status=online after switch, got %+v", store.Snapshot())
 	}
 }
+
+func TestOrchestrator_SwitchModelReloadsEnvContextAndCaps14B(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	accDir := filepath.Join(vaultDir, "shift5")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "token.json"), []byte(`{"access_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envPath := filepath.Join(tmp, ".env")
+	if err := os.WriteFile(envPath, []byte("MODEL_CONTEXT=49152\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := state.NewStore(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(func(s *state.State) {
+		s.CurrentAccountIndex = 0
+		s.CurrentAccountName = "shift5"
+		s.SessionName = "colab_router_engine"
+		s.Stage = state.StageOnline
+		s.Status = "online"
+	})
+
+	// Simulate stale in-memory ModelContext=32768 from before .env was edited.
+	cfg := &config.Config{
+		EnvPath:      envPath,
+		VaultDir:     vaultDir,
+		ModelName:    "qwen3-vl-8b-uncensored",
+		ModelContext: 32768,
+		SetupTimeout: time.Minute,
+	}
+
+	fb := &fakeBackend{}
+	orch := New(cfg, store, fb, &fakeTunnel{}, nil)
+
+	// 7B (~4.68 GB) should pick up 49152 directly from .env without service restart.
+	opt7B := models.ModelOption{
+		ID:        "deepseek-r1-distill-qwen-7b-heretic",
+		Name:      "DeepSeek-R1-Distill-Qwen-7B-heretic (Q4_K_M, text-only)",
+		SizeBytes: 4_683_073_408,
+	}
+	if err := orch.SwitchModel(context.Background(), opt7B); err != nil {
+		t.Fatalf("unexpected SwitchModel 7B error: %v", err)
+	}
+	if fb.lastSwitchCtx != 49152 {
+		t.Fatalf("7B SwitchModel got modelContext=%d, want 49152", fb.lastSwitchCtx)
+	}
+
+	// 14B (~8.99 GB) should be capped at 32768 so it fits T4 VRAM.
+	opt14B := models.ModelOption{
+		ID:        "deepseek-r1-distill-qwen-14b-heretic",
+		Name:      "DeepSeek-R1-Distill-Qwen-14B-heretic (Q4_K_M, text-only)",
+		SizeBytes: 8_988_110_144,
+	}
+	if err := orch.SwitchModel(context.Background(), opt14B); err != nil {
+		t.Fatalf("unexpected SwitchModel 14B error: %v", err)
+	}
+	if fb.lastSwitchCtx != 32768 {
+		t.Fatalf("14B SwitchModel got modelContext=%d, want 32768", fb.lastSwitchCtx)
+	}
+}
+

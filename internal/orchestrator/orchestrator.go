@@ -24,7 +24,7 @@ type ColabBackend interface {
 	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
 	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
-	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, timeout time.Duration) error
+	SwitchModel(ctx context.Context, acc vault.Account, sessionName, sshKeyPath, oldModel, targetModel, extraAlias, ggufURL, ggufFile, mmprojURL, mmprojFile string, modelContext int, timeout time.Duration) error
 }
 
 // TunnelNotifier is called when the active session/account changes or pauses for maintenance.
@@ -646,11 +646,20 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		}()
 	}
 
+	ctxLen := config.ReadEnvInt(o.cfg.EnvPath, "MODEL_CONTEXT", o.cfg.ModelContext)
+	if ctxLen <= 0 {
+		ctxLen = 32768
+	}
+	if opt.SizeBytes > 7_500_000_000 && ctxLen > 32768 {
+		o.logger.Printf("[orchestrator] capping num_ctx to 32768 for large model %s (size=%d bytes)", opt.ID, opt.SizeBytes)
+		ctxLen = 32768
+	}
+
 	extraAlias := strings.TrimSpace(opt.ID)
 	if extraAlias != "" && extraAlias != targetModel {
-		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) with dual alias: %s + %s", st.SessionName, acc.Name, targetModel, extraAlias)
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) with dual alias: %s + %s (num_ctx=%d)", st.SessionName, acc.Name, targetModel, extraAlias, ctxLen)
 	} else {
-		o.logger.Printf("[orchestrator] running remote model switch on %s (%s)", st.SessionName, acc.Name)
+		o.logger.Printf("[orchestrator] running remote model switch on %s (%s) (num_ctx=%d)", st.SessionName, acc.Name, ctxLen)
 	}
 	err = o.backend.SwitchModel(
 		ctx,
@@ -664,6 +673,7 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		opt.GGUFFile,
 		opt.MMProjURL,
 		opt.MMProjFile,
+		ctxLen,
 		o.cfg.SetupTimeout,
 	)
 	if err != nil {

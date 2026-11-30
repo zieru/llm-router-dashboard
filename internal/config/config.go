@@ -10,8 +10,9 @@ import (
 
 // Config holds runtime configuration loaded from .env and environment variables.
 type Config struct {
-	VaultDir               string
-	StateFile              string
+	EnvPath                 string
+	VaultDir                string
+	StateFile               string
 	OrchestratorLog        string
 	AccountCount           int
 	ShiftMaxHours          float64
@@ -49,6 +50,7 @@ func Load(envPath string) (*Config, error) {
 	}
 
 	cfg := &Config{
+		EnvPath:                 envPath,
 		VaultDir:                getEnv("VAULT_DIR", "vault"),
 		StateFile:               getEnv("STATE_FILE", "state.json"),
 		OrchestratorLog:         getEnv("ORCHESTRATOR_LOG", "orchestrator.log"),
@@ -161,4 +163,40 @@ func getEnvBool(key string, fallback bool) bool {
 		}
 	}
 	return fallback
+}
+
+// ReadEnvInt reads key directly from envPath (if present and valid), allowing
+// runtime reloads of .env changes without restarting the router process.
+func ReadEnvInt(envPath, key string, fallback int) int {
+	if envPath != "" {
+		if f, err := os.Open(envPath); err == nil {
+			defer f.Close()
+			scanner := bufio.NewScanner(f)
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				if strings.HasPrefix(line, "export ") {
+					line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+				}
+				idx := strings.IndexByte(line, '=')
+				if idx <= 0 {
+					continue
+				}
+				k := strings.TrimSpace(line[:idx])
+				if k != key {
+					continue
+				}
+				val := strings.TrimSpace(line[idx+1:])
+				if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+					val = val[1 : len(val)-1]
+				}
+				if parsed, pErr := strconv.Atoi(strings.TrimSpace(val)); pErr == nil {
+					return parsed
+				}
+			}
+		}
+	}
+	return getEnvInt(key, fallback)
 }

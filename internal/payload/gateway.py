@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 DEFAULT_MODEL_NAME = os.environ.get("MODEL_NAME", "qwen3-vl-8b-uncensored")
 ACTIVE_MODEL_FILE = os.environ.get("ACTIVE_MODEL_FILE", "/root/.colab-router/active_model")
+ACTIVE_CONTEXT_FILE = os.environ.get("ACTIVE_CONTEXT_FILE", "/root/.colab-router/active_context")
 USAGE_FILE = os.environ.get("USAGE_FILE", "/root/.colab-router/usage.json")
 CONTEXT_LEN = int(os.environ.get("MODEL_CONTEXT", "32768"))
 LISTEN_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1")
@@ -32,6 +33,17 @@ _vm_stats_lock = threading.Lock()
 _vm_stats_cache = {"ts": 0.0, "data": None}
 _prev_cpu_sample = None
 _start_monotonic = time.monotonic()
+
+
+def get_active_context():
+    try:
+        with open(ACTIVE_CONTEXT_FILE, "r", encoding="utf-8") as f:
+            val = int(f.read().strip())
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return CONTEXT_LEN
 
 
 def get_active_model():
@@ -333,7 +345,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             "vram_total_mb": gpu["vram_total_mb"],
             "model_in_vram": model_in_vram,
             "engine": query_ollama_version(),
-            "context": CONTEXT_LEN,
+            "context": get_active_context(),
             "models": models,
         }
         self._send_json(200, payload)
@@ -351,7 +363,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             req_json["model"] = get_active_model()
 
         options = req_json.setdefault("options", {})
-        options.setdefault("num_ctx", CONTEXT_LEN)
+        options.setdefault("num_ctx", get_active_context())
 
         is_stream = bool(req_json.get("stream", False))
         if is_stream:
