@@ -3,14 +3,19 @@ set -euo pipefail
 
 WORKDIR="${COLAB_ROUTER_WORKDIR:-/root/.colab-router}"
 MODEL_DIR="${WORKDIR}/models"
-MODEL_NAME="${MODEL_NAME:-qwen3-vl-8b-heretic}"
+MODEL_NAME="${MODEL_NAME:-auto}"
+MODEL_ALIAS="${MODEL_ALIAS:-}"
 CONTEXT_LEN="${MODEL_CONTEXT:-32768}"
 
-MODEL_GGUF_URL="${MODEL_GGUF_URL:-https://huggingface.co/mradermacher/Qwen-3-VL-8B-Instruct-heretic-GGUF/resolve/main/Qwen-3-VL-8B-Instruct-heretic.Q4_K_M.gguf}"
-MMPROJ_GGUF_URL="${MMPROJ_GGUF_URL:-https://huggingface.co/mradermacher/Qwen-3-VL-8B-Instruct-heretic-GGUF/resolve/main/Qwen-3-VL-8B-Instruct-heretic.mmproj-Q8_0.gguf}"
+if [ -z "${MODEL_GGUF_URL:-}" ]; then
+  MODEL_GGUF_URL="https://huggingface.co/mradermacher/Qwen-3-VL-8B-Instruct-heretic-GGUF/resolve/main/Qwen-3-VL-8B-Instruct-heretic.Q4_K_M.gguf"
+  MMPROJ_GGUF_URL="${MMPROJ_GGUF_URL:-https://huggingface.co/mradermacher/Qwen-3-VL-8B-Instruct-heretic-GGUF/resolve/main/Qwen-3-VL-8B-Instruct-heretic.mmproj-Q8_0.gguf}"
+else
+  MMPROJ_GGUF_URL="${MMPROJ_GGUF_URL:-}"
+fi
 
-MODEL_FILE="${MODEL_DIR}/model.Q4_K_M.gguf"
-MMPROJ_FILE="${MODEL_DIR}/mmproj.Q8_0.gguf"
+MODEL_FILE="${MODEL_DIR}/model.gguf"
+MMPROJ_FILE="${MODEL_DIR}/mmproj.gguf"
 
 mkdir -p "${MODEL_DIR}"
 
@@ -41,18 +46,33 @@ fi
 echo "[setup] Downloading model GGUF..."
 curl -fL -C - --retry 5 --retry-delay 3 -o "${MODEL_FILE}" "${MODEL_GGUF_URL}"
 
-echo "[setup] Downloading mmproj GGUF..."
-curl -fL -C - --retry 5 --retry-delay 3 -o "${MMPROJ_FILE}" "${MMPROJ_GGUF_URL}"
-
-echo "[setup] Writing Modelfile with dual FROM lines (Ollama >= 0.34 compatible)..."
-cat > "${WORKDIR}/Modelfile" <<EOF
+if [ -n "${MMPROJ_GGUF_URL}" ]; then
+  echo "[setup] Downloading mmproj GGUF..."
+  curl -fL -C - --retry 5 --retry-delay 3 -o "${MMPROJ_FILE}" "${MMPROJ_GGUF_URL}"
+  echo "[setup] Writing Modelfile with dual FROM lines (vision)..."
+  cat > "${WORKDIR}/Modelfile" <<EOF
 FROM ${MODEL_FILE}
 FROM ${MMPROJ_FILE}
 PARAMETER num_ctx ${CONTEXT_LEN}
 EOF
+else
+  echo "[setup] Writing Modelfile (text-only)..."
+  cat > "${WORKDIR}/Modelfile" <<EOF
+FROM ${MODEL_FILE}
+PARAMETER num_ctx ${CONTEXT_LEN}
+EOF
+fi
 
 echo "[setup] Creating Ollama model ${MODEL_NAME}..."
 ollama create "${MODEL_NAME}" -f "${WORKDIR}/Modelfile"
+
+if [ -n "${MODEL_ALIAS}" ] && [ "${MODEL_ALIAS}" != "${MODEL_NAME}" ]; then
+  echo "[setup] Registering alias ${MODEL_ALIAS} -> ${MODEL_NAME}..."
+  ollama cp "${MODEL_NAME}" "${MODEL_ALIAS}" || echo "[setup] WARN: ollama cp ${MODEL_NAME} -> ${MODEL_ALIAS} failed (non-fatal)" >&2
+fi
+
+printf '%s' "${MODEL_NAME}" > "${WORKDIR}/active_model"
+printf '%s' "${CONTEXT_LEN}" > "${WORKDIR}/active_context"
 
 echo "[setup] Warming model into VRAM..."
 curl -fsS http://127.0.0.1:11434/api/generate \

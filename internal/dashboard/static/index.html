@@ -719,7 +719,11 @@
         gwBadge.textContent = gw.online ? "Online" : "Offline";
         gwBadge.className = `badge ${gw.online ? "ok" : "off"}`;
       }
-      const activeModelLabel = st.active_model_source ? `${gw.active_model || "-"} (${st.active_model_source})` : (gw.active_model || "-");
+      const aliasLabel = d.model_alias || "auto";
+      const baseModel = gw.active_model || st.active_model || "-";
+      const activeModelLabel = (baseModel !== aliasLabel)
+        ? `${baseModel} (alias: ${aliasLabel})`
+        : baseModel;
       document.getElementById("gwModel").textContent = activeModelLabel;
       document.getElementById("gwURL").textContent = gw.endpoint_url || "-";
       document.getElementById("gwChecked").textContent = fmtTime(gw.last_checked);

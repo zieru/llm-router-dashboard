@@ -97,6 +97,7 @@ func main() {
 	switch subcmd {
 	case "orchestrator":
 		orch := orchestrator.New(cfg, store, colabCli, nil, logger)
+		orch.SetModelManager(modelMgr)
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
@@ -131,6 +132,7 @@ func main() {
 	case "all":
 		sup := tunnel.NewSupervisor(cfg, store, colabCli, logger)
 		orch := orchestrator.New(cfg, store, colabCli, sup, logger)
+		orch.SetModelManager(modelMgr)
 		ctrlSrv := control.NewServer(cfg.APIKey, store, orch, logger)
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)

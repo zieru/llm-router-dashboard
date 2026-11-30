@@ -26,6 +26,7 @@ type fakeBackend struct {
 	switchCalls      int
 	checkOllamaErr   error
 	restoredMappings []string
+	lastSetupSpec    colab.SetupSpec
 }
 
 func (f *fakeBackend) StopEndpoint(_ context.Context, acc vault.Account, endpoint string) error {
@@ -53,7 +54,8 @@ func (f *fakeBackend) ProvisionT4(_ context.Context, acc vault.Account, sessionN
 	}, nil
 }
 
-func (f *fakeBackend) UploadAndSetup(_ context.Context, _ vault.Account, _, _ string, _ time.Duration) error {
+func (f *fakeBackend) UploadAndSetup(_ context.Context, _ vault.Account, _ string, spec colab.SetupSpec, _ time.Duration) error {
+	f.lastSetupSpec = spec
 	return f.setupErr
 }
 
@@ -677,5 +679,43 @@ func TestOrchestrator_SweepOrphansSkipsActiveSSHSessions(t *testing.T) {
 		t.Fatalf("expected both m-s-usc1c10 and m-s-use5c0 stopped (skipping active & endpoint-matched SSH), got %v", fb.stoppedEndpoints)
 	}
 }
+
+func TestOrchestrator_ProvisionUsesPersistedSelectedModelAndAutoAlias(t *testing.T) {
+	_, store, cfg := setupTestVault(t, "shift1", "shift2")
+	cfg.ModelName = "auto"
+
+	// Simulate that Ahmad previously switched to Huihui-Qwen3.5-9B-abliterated (Q4_K_M)
+	// and then a shift rotation / new provision happens.
+	_ = store.Update(func(s *state.State) {
+		s.SelectedModelID = "huihui-qwen3-5-9b-abliterated-mradermacher-q4_k_m"
+		s.Stage = state.StageWaitingForGPU
+		s.Status = "waiting_for_gpu"
+	})
+
+	fb := &fakeBackend{}
+	orch := New(cfg, store, fb, &fakeTunnel{}, nil)
+
+	if err := orch.step(context.Background()); err != nil {
+		t.Fatalf("unexpected step error: %v", err)
+	}
+
+	if fb.lastSetupSpec.ModelName != "huihui-qwen3-5-9b-abliterated-mradermacher-q4_k_m" {
+		t.Fatalf("provision ModelName = %q, want persisted selected model", fb.lastSetupSpec.ModelName)
+	}
+	if fb.lastSetupSpec.ModelAlias != "auto" {
+		t.Fatalf("provision ModelAlias = %q, want auto", fb.lastSetupSpec.ModelAlias)
+	}
+	if !strings.Contains(fb.lastSetupSpec.GGUFURL, "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf") {
+		t.Fatalf("provision GGUFURL = %q, want Huihui-Qwen3.5-9B-abliterated", fb.lastSetupSpec.GGUFURL)
+	}
+	if !strings.Contains(fb.lastSetupSpec.MMProjURL, "Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf") {
+		t.Fatalf("provision MMProjURL = %q, want vision mmproj", fb.lastSetupSpec.MMProjURL)
+	}
+	st := store.Snapshot()
+	if st.ActiveModel != "huihui-qwen3-5-9b-abliterated-mradermacher-q4_k_m" {
+		t.Fatalf("ActiveModel = %q, want huihui-qwen3-5-9b-abliterated-mradermacher-q4_k_m", st.ActiveModel)
+	}
+}
+
 
 

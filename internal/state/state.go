@@ -84,6 +84,7 @@ type State struct {
 	TunnelLastRestart   time.Time                  `json:"tunnel_last_restart,omitempty"`
 	ActiveModel         string                     `json:"active_model,omitempty"`
 	ActiveModelSource   string                     `json:"active_model_source,omitempty"`
+	SelectedModelID     string                     `json:"selected_model_id,omitempty"`
 	ActiveContext       int                        `json:"active_context,omitempty"`
 	ContextNote         string                     `json:"context_note,omitempty"`
 	Switching           bool                       `json:"switching,omitempty"`

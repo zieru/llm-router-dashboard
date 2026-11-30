@@ -399,8 +399,17 @@ func (c *Client) StopEndpoint(ctx context.Context, acc vault.Account, endpoint s
 	return fmt.Errorf("colab stop --endpoint %s failed: %w (%s %s)", endpoint, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 }
 
+// SetupSpec configures the model, alias, GGUF URLs, and context length installed by setup.sh.
+type SetupSpec struct {
+	ModelName    string
+	ModelAlias   string
+	GGUFURL      string
+	MMProjURL    string
+	ModelContext int
+}
+
 // UploadAndSetup uploads gateway.py and setup.sh to the Colab session and executes setup.sh.
-func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error {
+func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionName string, spec SetupSpec, timeout time.Duration) error {
 	env, err := c.AccountEnv(acc)
 	if err != nil {
 		return err
@@ -452,13 +461,31 @@ func (c *Client) UploadAndSetup(ctx context.Context, acc vault.Account, sessionN
 		return fmt.Errorf("scp payload failed: %w (%s %s)", err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	}
 
-	ctxLen := c.modelContext
+	ctxLen := spec.ModelContext
+	if ctxLen <= 0 {
+		ctxLen = c.modelContext
+	}
 	if ctxLen <= 0 {
 		ctxLen = defaultModelContext
 	}
+	modelName := strings.TrimSpace(spec.ModelName)
+	if modelName == "" {
+		modelName = "auto"
+	}
 
-	// Execute setup.sh inside the Colab VM.
-	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && MODEL_NAME=%q MODEL_CONTEXT=%d bash /root/.colab-router/setup.sh", modelName, ctxLen)
+	// Execute setup.sh inside the Colab VM with primary model, alias, and optional custom GGUF URLs.
+	var envParts []string
+	envParts = append(envParts, fmt.Sprintf("MODEL_NAME=%q", modelName))
+	if strings.TrimSpace(spec.ModelAlias) != "" {
+		envParts = append(envParts, fmt.Sprintf("MODEL_ALIAS=%q", strings.TrimSpace(spec.ModelAlias)))
+	}
+	envParts = append(envParts, fmt.Sprintf("MODEL_CONTEXT=%d", ctxLen))
+	if strings.TrimSpace(spec.GGUFURL) != "" {
+		envParts = append(envParts, fmt.Sprintf("MODEL_GGUF_URL=%q", strings.TrimSpace(spec.GGUFURL)))
+		envParts = append(envParts, fmt.Sprintf("MMPROJ_GGUF_URL=%q", strings.TrimSpace(spec.MMProjURL)))
+	}
+
+	execCmd := fmt.Sprintf("chmod +x /root/.colab-router/setup.sh /root/.colab-router/gateway.py && %s bash /root/.colab-router/setup.sh", strings.Join(envParts, " "))
 	sshArgs := append([]string{}, sshOpts...)
 	sshArgs = append(sshArgs, "root@colab-runtime", execCmd)
 	if stdout, stderr, err := c.runner.Run(runCtx, env, "", "ssh", sshArgs...); err != nil {

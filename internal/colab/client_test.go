@@ -269,12 +269,17 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 	client.SetSSHKeyPath("/custom/id_ed25519")
 	client.SetModelContext(49152)
 
-	if err := client.UploadAndSetup(context.Background(), acc, "colab_router_engine", "qwen3-vl-8b-uncensored", 10*time.Second); err != nil {
+	spec := SetupSpec{
+		ModelName:  "deepseek-r1-distill-qwen-7b-heretic",
+		ModelAlias: "auto",
+		GGUFURL:    "https://huggingface.co/saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic/resolve/main/DeepSeek-R1-Distill-Qwen-7B-heretic-Q4_K_M.gguf",
+	}
+	if err := client.UploadAndSetup(context.Background(), acc, "colab_router_engine", spec, 10*time.Second); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	var sshCalls, scpCalls int
-	var sawContext bool
+	var sawContext, sawAlias, sawGGUF bool
 	for _, c := range runner.calls {
 		if c.name == "ssh" {
 			sshCalls++
@@ -288,6 +293,12 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 			if strings.Contains(joined, "MODEL_CONTEXT=49152") {
 				sawContext = true
 			}
+			if strings.Contains(joined, `MODEL_ALIAS="auto"`) {
+				sawAlias = true
+			}
+			if strings.Contains(joined, `MODEL_GGUF_URL=`) && strings.Contains(joined, `MMPROJ_GGUF_URL=""`) {
+				sawGGUF = true
+			}
 		}
 		if c.name == "scp" {
 			scpCalls++
@@ -300,8 +311,9 @@ func TestUploadAndSetup_UsesRootTargetAndIdentityKey(t *testing.T) {
 			}
 		}
 	}
-	if sshCalls != 2 || scpCalls != 1 || !sawContext {
-		t.Fatalf("expected 2 ssh calls, 1 scp call, and MODEL_CONTEXT=49152, got ssh=%d scp=%d sawContext=%v", sshCalls, scpCalls, sawContext)
+	if sshCalls != 2 || scpCalls != 1 || !sawContext || !sawAlias || !sawGGUF {
+		t.Fatalf("expected 2 ssh, 1 scp, context, alias, gguf; got ssh=%d scp=%d ctx=%v alias=%v gguf=%v",
+			sshCalls, scpCalls, sawContext, sawAlias, sawGGUF)
 	}
 }
 

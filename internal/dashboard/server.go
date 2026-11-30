@@ -87,6 +87,7 @@ type DashboardPayload struct {
 	AutoRotationIn   string        `json:"auto_rotation_in"`
 	ShiftProgressPct  float64       `json:"shift_progress_pct"`
 	ShiftMaxHours     float64       `json:"shift_max_hours"`
+	ModelAlias        string        `json:"model_alias"`
 	AutoUpdateEnabled bool          `json:"auto_update_enabled"`
 	Timestamp         time.Time     `json:"timestamp"`
 }
@@ -216,6 +217,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		AutoRotationIn:    remStr,
 		ShiftProgressPct:  pct,
 		ShiftMaxHours:     s.cfg.ShiftMaxHours,
+		ModelAlias:        s.cfg.ModelName,
 		AutoUpdateEnabled: st.IsAutoUpdateEnabled(s.cfg.AutoUpdate),
 		Timestamp:         now,
 	}

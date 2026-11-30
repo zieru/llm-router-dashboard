@@ -22,7 +22,7 @@ import (
 type ColabBackend interface {
 	ProvisionT4(ctx context.Context, acc vault.Account, sessionName string, timeout time.Duration) (colab.SessionInfo, error)
 	ListSessions(ctx context.Context, acc vault.Account) ([]colab.SessionInfo, error)
-	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName, modelName string, timeout time.Duration) error
+	UploadAndSetup(ctx context.Context, acc vault.Account, sessionName string, spec colab.SetupSpec, timeout time.Duration) error
 	ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error
 	StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error
 	CheckOllama(ctx context.Context, acc vault.Account, sessionName, sshKeyPath string) error
@@ -41,13 +41,14 @@ type TunnelNotifier interface {
 // Orchestrator manages multi-account Colab T4 provisioning, shift rotation,
 // pre-provisioning, backoff, and manual controls.
 type Orchestrator struct {
-	cfg     *config.Config
-	store   *state.Store
-	backend ColabBackend
-	tunnel  TunnelNotifier
-	logger  *log.Logger
-	httpCli *http.Client
-	nowFn   func() time.Time
+	cfg      *config.Config
+	store    *state.Store
+	backend  ColabBackend
+	tunnel   TunnelNotifier
+	modelMgr *models.Manager
+	logger   *log.Logger
+	httpCli  *http.Client
+	nowFn    func() time.Time
 
 	triggerCh        chan struct{}
 	shiftCh          chan shiftRequest
@@ -92,6 +93,12 @@ func New(cfg *config.Config, store *state.Store, backend ColabBackend, tunnel Tu
 		verifyRetryDelay: 5 * time.Second,
 		activeSSHFn:      colab.FindActiveSSHSessions,
 	}
+}
+
+// SetModelManager attaches the model catalog manager so new provisions/rotations
+// can resolve persistent user-selected models from state.json.
+func (o *Orchestrator) SetModelManager(m *models.Manager) {
+	o.modelMgr = m
 }
 
 // TriggerClaim wakes the orchestrator to immediately try claiming a GPU
@@ -321,7 +328,8 @@ func (o *Orchestrator) maybeStartPreProvision(ctx context.Context, accounts []va
 			return
 		}
 
-		if err := o.backend.UploadAndSetup(ctx, nextAcc, o.cfg.SessionName, o.cfg.ModelName, o.cfg.SetupTimeout); err != nil {
+		spec, _, _ := o.resolveProvisionSpec(ctx)
+		if err := o.backend.UploadAndSetup(ctx, nextAcc, o.cfg.SessionName, spec, o.cfg.SetupTimeout); err != nil {
 			o.logger.Printf("[orchestrator] pre-provision setup failed for %s: %v", nextAcc.Name, err)
 			_ = o.backend.ReleaseSession(ctx, nextAcc, o.cfg.SessionName)
 			_ = o.store.Update(func(s *state.State) {
@@ -503,7 +511,8 @@ func (o *Orchestrator) provisionWithFallback(ctx context.Context, accounts []vau
 			}
 		})
 
-		if err := o.backend.UploadAndSetup(ctx, acc, sess.Name, o.cfg.ModelName, o.cfg.SetupTimeout); err != nil {
+		spec, selectedOpt, contextNote := o.resolveProvisionSpec(ctx)
+		if err := o.backend.UploadAndSetup(ctx, acc, sess.Name, spec, o.cfg.SetupTimeout); err != nil {
 			o.logger.Printf("[orchestrator] setup payload failed on %s: %v", acc.Name, err)
 			_ = o.backend.ReleaseSession(ctx, acc, sess.Name)
 			o.recordProvisionFailure(acc.Name, err)
@@ -517,11 +526,18 @@ func (o *Orchestrator) provisionWithFallback(ctx context.Context, accounts []vau
 		}
 
 		// Stage 3: Loading VRAM + tunnel.
-		o.logger.Printf("[orchestrator] Stage 3 Loading VRAM + tunnel for %s (%s)", acc.Name, sess.Name)
+		o.logger.Printf("[orchestrator] Stage 3 Loading VRAM + tunnel for %s (%s, model=%s, alias=%s, num_ctx=%d)",
+			acc.Name, sess.Name, spec.ModelName, spec.ModelAlias, spec.ModelContext)
 		_ = o.store.Update(func(s *state.State) {
 			s.Stage = state.StageLoadingVRAMTunnel
 			s.Status = "loading_vram_tunnel"
-			s.StageDetail = "Loading model into VRAM and activating SSH tunnel"
+			s.StageDetail = fmt.Sprintf("Loading %s into VRAM and activating SSH tunnel", spec.ModelName)
+			s.ActiveModel = spec.ModelName
+			if selectedOpt != nil {
+				s.ActiveModelSource = selectedOpt.Name
+			}
+			s.ActiveContext = spec.ModelContext
+			s.ContextNote = contextNote
 			s.ShiftStart = o.nowFn().UTC()
 			if isRotation {
 				s.TotalRotations++
@@ -838,6 +854,7 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		s.Status = "online"
 		s.ActiveModel = primaryModel
 		s.ActiveModelSource = opt.Name
+		s.SelectedModelID = primaryModel
 		s.ActiveContext = ctxLen
 		s.ContextNote = contextNote
 		s.StageDetail = fmt.Sprintf("Model switched to %s (num_ctx=%d)", opt.Name, ctxLen)
@@ -851,6 +868,59 @@ func (o *Orchestrator) SwitchModel(ctx context.Context, opt models.ModelOption) 
 		o.logGPUOffloadStatus(checkCtx)
 	}()
 	return nil
+}
+
+// resolveProvisionSpec builds the SetupSpec for a new session (provision, rotation,
+// or pre-provision), honoring the persisted SelectedModelID from state.json so shift
+// rotations never revert the user's chosen model back to the default.
+func (o *Orchestrator) resolveProvisionSpec(ctx context.Context) (colab.SetupSpec, *models.ModelOption, string) {
+	alias := strings.TrimSpace(o.cfg.ModelName)
+	if alias == "" {
+		alias = "auto"
+	}
+	rawCtx := config.ReadEnvInt(o.cfg.EnvPath, "MODEL_CONTEXT", o.cfg.ModelContext)
+	if rawCtx <= 0 {
+		rawCtx = 32768
+	}
+
+	st := o.store.Snapshot()
+	selectedID := strings.TrimSpace(st.SelectedModelID)
+	if selectedID != "" {
+		var opt models.ModelOption
+		var ok bool
+		if o.modelMgr != nil {
+			opt, ok = o.modelMgr.FindByID(ctx, selectedID)
+		} else {
+			for _, b := range models.BuiltinModels() {
+				if b.ID == selectedID || b.Name == selectedID {
+					opt, ok = b, true
+					break
+				}
+			}
+		}
+		if ok && opt.GGUFURL != "" {
+			ctxLen := rawCtx
+			contextNote := ""
+			if opt.SizeBytes > 7_500_000_000 && rawCtx > 32768 {
+				ctxLen = 32768
+				contextNote = fmt.Sprintf("num_ctx di-cap 32768 (dari %d) agar muat VRAM T4", rawCtx)
+			}
+			return colab.SetupSpec{
+				ModelName:    opt.ID,
+				ModelAlias:   alias,
+				GGUFURL:      opt.GGUFURL,
+				MMProjURL:    opt.MMProjURL,
+				ModelContext: ctxLen,
+			}, &opt, contextNote
+		}
+		o.logger.Printf("[orchestrator] persisted SelectedModelID %q not found in catalog; falling back to default %s", selectedID, alias)
+	}
+
+	return colab.SetupSpec{
+		ModelName:    alias,
+		ModelAlias:   alias,
+		ModelContext: rawCtx,
+	}, nil, ""
 }
 
 // sweepOrphans unassigns orphaned/stale T4/GPU and CPU sessions (by endpoint ID)

@@ -68,7 +68,7 @@ func Load(envPath string) (*Config, error) {
 		DashboardAddr:           getEnv("DASHBOARD_ADDR", "127.0.0.1:18080"),
 		PublicEndpointURL:       strings.TrimRight(getEnv("PUBLIC_ENDPOINT_URL", "http://127.0.0.1:18000/v1"), "/"),
 		APIKey:                  getEnv("GDQ_API_KEY", ""),
-		ModelName:               getEnv("MODEL_NAME", "qwen3-vl-8b-uncensored"),
+		ModelName:               getEnv("MODEL_NAME", "auto"),
 		ModelContext:            getEnvInt("MODEL_CONTEXT", 32768),
 		AutoUpdate:              getEnvBool("AUTO_UPDATE", true),
 		AutoUpdateCheckInterval: time.Duration(autoUpdateMins) * time.Minute,
