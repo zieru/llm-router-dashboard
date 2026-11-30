@@ -271,9 +271,11 @@
     <header>
       <h1>Colab LLM Router Dashboard</h1>
       <div class="controls">
+        <span id="versionBadge" class="badge" style="display:none;"></span>
         <input id="apiKey" type="password" placeholder="GDQ_API_KEY (Bearer)" />
         <button type="button" class="secondary" id="logoutBtn" onclick="logout()">Logout</button>
         <button id="claimBtn" onclick="claimGPU()">Claim GPU now</button>
+        <button type="button" class="secondary" id="updateBtn" onclick="triggerUpdate()" disabled>Update</button>
       </div>
     </header>
 
@@ -450,11 +452,25 @@
     apiKeyInput.value = localStorage.getItem("gdq_api_key") || "";
     apiKeyInput.addEventListener("input", () => {
       localStorage.setItem("gdq_api_key", apiKeyInput.value.trim());
+      syncUpdateButtonState();
     });
+
+    function syncUpdateButtonState() {
+      const hasKey = apiKeyInput.value.trim() !== "";
+      const btn = document.getElementById("updateBtn");
+      if (btn) btn.disabled = !hasKey;
+      if (!hasKey) {
+        const badge = document.getElementById("versionBadge");
+        if (badge) badge.style.display = "none";
+      } else {
+        checkUpdateStatus();
+      }
+    }
 
     function logout() {
       localStorage.removeItem("gdq_api_key");
       apiKeyInput.value = "";
+      syncUpdateButtonState();
       refresh();
       refreshLogs(false);
       showToast("Logged out (API key cleared from browser)");
@@ -873,6 +889,62 @@
       }
     }
 
+    async function checkUpdateStatus() {
+      const key = apiKeyInput.value.trim();
+      const badge = document.getElementById("versionBadge");
+      if (!key || !badge) return;
+      try {
+        const res = await fetch("/api/update/status", {
+          headers: { "Authorization": "Bearer " + key }
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        const chk = data.check || {};
+        if (!chk.current_short) return;
+        badge.style.display = "inline-block";
+        if (chk.update_available) {
+          badge.className = "badge warn";
+          badge.textContent = `Update tersedia (${chk.current_short} -> ${chk.latest_short})`;
+        } else {
+          badge.className = "badge info";
+          badge.textContent = `sha: ${chk.current_short}`;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function triggerUpdate() {
+      const headers = getAuthHeaders();
+      if (!headers) return;
+      const btn = document.getElementById("updateBtn");
+      btn.disabled = true;
+      btn.textContent = "Updating...";
+      try {
+        const res = await fetch("/api/update", { method: "POST", headers });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || "Update failed", true);
+          return;
+        }
+        showToast(data.message || "Update completed");
+        if (data.updated) {
+          setTimeout(() => {
+            refresh();
+            checkUpdateStatus();
+          }, 3000);
+        } else {
+          checkUpdateStatus();
+        }
+      } catch (e) {
+        showToast("Update request failed", true);
+      } finally {
+        btn.disabled = apiKeyInput.value.trim() === "";
+        btn.textContent = "Update";
+      }
+    }
+
+    syncUpdateButtonState();
     refresh();
     loadModelsCatalog();
     refreshLogs(false);

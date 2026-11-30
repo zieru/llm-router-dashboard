@@ -9,10 +9,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/zieru/llm-router-dashboard/internal/accounts"
 	"github.com/zieru/llm-router-dashboard/internal/models"
 	"github.com/zieru/llm-router-dashboard/internal/state"
+	"github.com/zieru/llm-router-dashboard/internal/updater"
 )
 
 // Controller defines the orchestrator actions exposed by the Control API.
@@ -24,14 +27,20 @@ type Controller interface {
 
 // Server serves the authenticated Control API on 127.0.0.1:18081.
 type Server struct {
-	apiKey     string
-	store      *state.Store
-	controller Controller
-	modelMgr   *models.Manager
-	accountMgr *accounts.Manager
-	logPath    string
-	logger     *log.Logger
-	mux        *http.ServeMux
+	apiKey          string
+	store           *state.Store
+	controller      Controller
+	modelMgr        *models.Manager
+	accountMgr      *accounts.Manager
+	updater         *updater.Updater
+	onUpdateRestart func(exePath, bakPath string)
+	logPath         string
+	logger          *log.Logger
+	mux             *http.ServeMux
+
+	updateMu       sync.Mutex
+	cachedCheck    updater.CheckResult
+	cachedCheckAt  time.Time
 }
 
 // NewServer creates a Control API HTTP handler.
@@ -43,6 +52,7 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 		apiKey:     apiKey,
 		store:      store,
 		controller: controller,
+		updater:    updater.New(),
 		logPath:    "orchestrator.log",
 		logger:     logger,
 		mux:        http.NewServeMux(),
@@ -51,6 +61,8 @@ func NewServer(apiKey string, store *state.Store, controller Controller, logger 
 	s.mux.HandleFunc("/api/trigger", s.withAuth(s.handleTrigger))
 	s.mux.HandleFunc("/api/shift", s.withAuth(s.handleShift))
 	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
+	s.mux.HandleFunc("/api/update", s.withAuth(s.handleUpdate))
+	s.mux.HandleFunc("/api/update/status", s.withAuth(s.handleUpdateStatus))
 	s.mux.HandleFunc("/api/models/switch", s.withAuth(s.handleModelSwitch))
 	s.mux.HandleFunc("/api/accounts/oauth-url", s.withAuth(s.handleOAuthURL))
 	s.mux.HandleFunc("/api/accounts/add", s.withAuth(s.handleAddAccount))
@@ -72,6 +84,18 @@ func (s *Server) SetLogPath(path string) {
 	if path != "" {
 		s.logPath = path
 	}
+}
+
+// SetUpdater overrides the updater (used in tests).
+func (s *Server) SetUpdater(u *updater.Updater) {
+	if u != nil {
+		s.updater = u
+	}
+}
+
+// SetOnUpdateRestart sets the callback invoked after a new binary is installed.
+func (s *Server) SetOnUpdateRestart(fn func(exePath, bakPath string)) {
+	s.onUpdateRestart = fn
 }
 
 // Handler returns the http.Handler for the Control API.
@@ -291,6 +315,103 @@ func readTailLines(path string, maxLines int) ([]string, error) {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return lines, nil
+}
+
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	s.updateMu.Lock()
+	if time.Since(s.cachedCheckAt) < 5*time.Minute && s.cachedCheck.CurrentSHA != "" {
+		cached := s.cachedCheck
+		s.updateMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "check": cached})
+		return
+	}
+	s.updateMu.Unlock()
+
+	res, err := s.updater.Check(r.Context(), "")
+	if err == nil {
+		s.updateMu.Lock()
+		s.cachedCheck = res
+		s.cachedCheckAt = time.Now()
+		s.updateMu.Unlock()
+	}
+	payload := map[string]any{
+		"ok":    true,
+		"check": res,
+	}
+	if err != nil {
+		payload["warning"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	st := s.store.Snapshot()
+	if st.Switching {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "Update ditolak: router sedang mengganti model. Tunggu hingga selesai.",
+		})
+		return
+	}
+	if st.Stage == state.StageInstallingModel || st.Stage == state.StageLoadingVRAMTunnel {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "Update ditolak: router sedang dalam proses setup model / aktivasi tunnel. Tunggu hingga stage Online atau Waiting for GPU.",
+		})
+		return
+	}
+
+	res, err := s.updater.PrepareUpdate(r.Context(), "")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	s.updateMu.Lock()
+	s.cachedCheck = updater.CheckResult{
+		CurrentSHA:      res.NewSHA,
+		CurrentShort:    res.NewShort,
+		LatestSHA:       res.NewSHA,
+		LatestShort:     res.NewShort,
+		UpdateAvailable: false,
+	}
+	s.cachedCheckAt = time.Now()
+	s.updateMu.Unlock()
+
+	if !res.Updated {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"updated": false,
+			"sha256":  res.NewShort,
+			"message": res.Message,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"updated": true,
+		"sha256":  res.NewShort,
+		"message": res.Message,
+	})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	if s.onUpdateRestart != nil {
+		go func(exePath, bakPath string) {
+			time.Sleep(350 * time.Millisecond)
+			s.onUpdateRestart(exePath, bakPath)
+		}(res.ExePath, res.BackupPath)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -9,7 +9,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -24,13 +26,18 @@ import (
 	"github.com/zieru/llm-router-dashboard/internal/state"
 	"github.com/zieru/llm-router-dashboard/internal/tunnel"
 	"github.com/zieru/llm-router-dashboard/internal/updater"
-	"path/filepath"
 )
 
 func main() {
 	envFile := flag.String("env", ".env", "Path to .env file")
 	doUpdate := flag.Bool("update", false, "Check GitHub Releases for a newer linux/amd64 binary, verify checksum, update, and restart service")
+	rollbackWatch := flag.Bool("rollback-watch", false, "Internal rollback watchdog")
 	flag.Parse()
+
+	if *rollbackWatch && flag.NArg() >= 3 {
+		_ = updater.RollbackWatch(flag.Arg(0), flag.Arg(1), flag.Arg(2), 20*time.Second)
+		return
+	}
 
 	if *doUpdate {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -66,6 +73,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var reexecMu sync.Mutex
+	var reexecExe, reexecBak string
+	triggerReexec := func(exePath, bakPath string) {
+		reexecMu.Lock()
+		reexecExe = exePath
+		reexecBak = bakPath
+		reexecMu.Unlock()
+		logger.Printf("[updater] shutting down tunnel and HTTP servers for in-place re-exec (PID %d preserved)", os.Getpid())
+		stop()
+	}
+
 	colabCli := colab.NewClient(cfg.ColabCLIBin, cfg.KeyringPython)
 	colabCli.SetSSHKeyPath(cfg.SSHKeyPath)
 	cachePath := "models_cache.json"
@@ -82,6 +100,7 @@ func main() {
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
 		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
+		ctrlSrv.SetOnUpdateRestart(triggerReexec)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -109,6 +128,7 @@ func main() {
 		ctrlSrv.SetModelManager(modelMgr)
 		ctrlSrv.SetAccountManager(accountMgr)
 		ctrlSrv.SetLogPath(cfg.OrchestratorLog)
+		ctrlSrv.SetOnUpdateRestart(triggerReexec)
 		dashSrv := dashboard.NewServer(cfg, store, logger)
 
 		var wg sync.WaitGroup
@@ -134,6 +154,24 @@ func main() {
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: all | orchestrator | tunnel | dashboard)\n", subcmd)
 		os.Exit(2)
+	}
+
+	reexecMu.Lock()
+	exe, bak := reexecExe, reexecBak
+	reexecMu.Unlock()
+	if exe != "" {
+		if bak != "" {
+			healthURL := "http://" + cfg.ControlAPIAddr + "/api/health"
+			watchCmd := exec.Command(bak, "-rollback-watch", exe, bak, healthURL)
+			watchCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			_ = watchCmd.Start()
+		}
+		logger.Printf("[updater] executing new binary %s (PID %d)", exe, os.Getpid())
+		logClose()
+		if err := syscall.Exec(exe, os.Args, os.Environ()); err != nil {
+			fmt.Fprintf(os.Stderr, "re-exec failed: %v\n", err)
+			os.Exit(1)
+		}
 	}
 }
 

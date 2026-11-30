@@ -127,3 +127,43 @@ func TestControlAPI_Logs(t *testing.T) {
 		t.Fatalf("unexpected logs tail: ok=%v len=%d first=%q last=%q", payload.OK, len(payload.Lines), payload.Lines[0], payload.Lines[len(payload.Lines)-1])
 	}
 }
+
+func TestControlAPI_UpdateSafetyGuard(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("secret-key", store, &mockController{}, nil)
+
+	// Unauthenticated -> 401
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// Stage 2 (InstallingModel) -> 409 Conflict
+	_ = store.Update(func(s *state.State) {
+		s.Stage = state.StageInstallingModel
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/update", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 during StageInstallingModel, got %d", rec.Code)
+	}
+
+	// Switching = true -> 409 Conflict
+	_ = store.Update(func(s *state.State) {
+		s.Stage = state.StageOnline
+		s.Switching = true
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/update", nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 during model switch, got %d", rec.Code)
+	}
+}
