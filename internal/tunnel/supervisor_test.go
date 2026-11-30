@@ -21,16 +21,55 @@ import (
 
 func TestBuildSSHArgs_UsesExplicitIPv4AndProxyCommand(t *testing.T) {
 	proxyCmd := "colab ssh --proxy-mode -s colab_router_engine --identity /home/zieru/.ssh/id_ed25519 --colab-internal-mode proxy"
-	args := BuildSSHArgs(18000, 8000, proxyCmd, "colab_router_engine")
+	args := BuildSSHArgs(18000, 8000, "/home/zieru/.ssh/id_ed25519", proxyCmd)
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "localhost") {
 		t.Fatalf("SSH args must never use localhost (IPv6 ::1 bug): %s", joined)
+	}
+	if !strings.Contains(joined, "-i /home/zieru/.ssh/id_ed25519") {
+		t.Fatalf("missing -i identity flag in %s", joined)
 	}
 	if !strings.Contains(joined, "127.0.0.1:18000:127.0.0.1:8000") {
 		t.Fatalf("missing explicit IPv4 forward in %s", joined)
 	}
 	if !strings.Contains(joined, "ProxyCommand="+proxyCmd) {
 		t.Fatalf("missing ProxyCommand in %s", joined)
+	}
+	if args[len(args)-1] != "root@colab-runtime" {
+		t.Fatalf("last arg (target) = %q, want %q", args[len(args)-1], "root@colab-runtime")
+	}
+}
+
+func TestFindOrphanedColabSSHPIDs(t *testing.T) {
+	proc := t.TempDir()
+	writeProc := func(pid, ppid int, comm, cmdline string) {
+		dir := filepath.Join(proc, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := strconv.Itoa(pid) + " (" + comm + ") S " + strconv.Itoa(ppid) + " 0 0 0"
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Live parent PID 500
+	writeProc(500, 1, "router", "router\x00all")
+	// Orphaned colab ssh for colab_router_engine (ppid=1) -> MUST be killed
+	writeProc(101, 1, "colab", "colab\x00ssh\x00--proxy-mode\x00-s\x00colab_router_engine\x00--colab-internal-mode\x00proxy")
+	// Active child colab ssh whose parent 500 is alive -> MUST NOT be killed
+	writeProc(102, 500, "colab", "colab\x00ssh\x00--proxy-mode\x00-s\x00colab_router_engine")
+	// Interactive user SSH (ppid=1) -> MUST NOT be killed
+	writeProc(103, 1, "ssh", "ssh\x00zieru@my-vps")
+	// Orphaned colab ssh for a different session -> MUST NOT be killed
+	writeProc(104, 1, "colab", "colab\x00ssh\x00--proxy-mode\x00-s\x00other_session")
+
+	got := findOrphanedColabSSHPIDs(proc, 500, "colab_router_engine")
+	if len(got) != 1 || got[0] != 101 {
+		t.Fatalf("findOrphanedColabSSHPIDs = %v, want [101]", got)
 	}
 }
 

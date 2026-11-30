@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -74,6 +78,8 @@ func (s *Supervisor) TriggerRestart() {
 
 // Run supervises the tunnel until ctx is canceled.
 func (s *Supervisor) Run(ctx context.Context) {
+	s.cleanupOrphanedSSH(ctx)
+
 	watchTicker := time.NewTicker(3 * time.Second)
 	probeTicker := time.NewTicker(s.cfg.ProbeInterval)
 	defer watchTicker.Stop()
@@ -301,11 +307,16 @@ func (p *osTunnelProc) Stop() error {
 	return nil
 }
 
-// BuildSSHArgs constructs the SSH arguments using explicit 127.0.0.1 (never localhost)
-// and `colab ssh --proxy-mode` as ProxyCommand.
-func BuildSSHArgs(localPort, remotePort int, proxyCommand, sessionName string) []string {
+// BuildSSHArgs constructs the SSH arguments using explicit 127.0.0.1 (never localhost),
+// the configured SSH private key (-i), `colab ssh --proxy-mode` as ProxyCommand,
+// and target `root@colab-runtime`.
+func BuildSSHArgs(localPort, remotePort int, sshKeyPath, proxyCommand string) []string {
+	if sshKeyPath == "" {
+		sshKeyPath = "/home/zieru/.ssh/id_ed25519"
+	}
 	forward := fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remotePort)
 	return []string{
+		"-i", sshKeyPath,
 		"-N",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=30",
@@ -314,7 +325,7 @@ func BuildSSHArgs(localPort, remotePort int, proxyCommand, sessionName string) [
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", fmt.Sprintf("ProxyCommand=%s", proxyCommand),
 		"-L", forward,
-		sessionName,
+		"root@colab-runtime",
 	}
 }
 
@@ -323,7 +334,7 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	if err != nil {
 		return nil, err
 	}
-	args := BuildSSHArgs(s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, s.colabCli.ProxyCommand(sessionName), sessionName)
+	args := BuildSSHArgs(s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, s.cfg.SSHKeyPath, s.colabCli.ProxyCommand(sessionName))
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -333,4 +344,105 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	s.logger.Printf("[tunnel] started SSH tunnel 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
 		s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
 	return newOSTunnelProc(cmd), nil
+}
+
+// cleanupOrphanedSSH terminates stale/orphaned `colab ssh --proxy-mode` (and its
+// parent-less ssh) processes targeting the configured session name from previous
+// router runs, leaving interactive user SSH sessions untouched.
+func (s *Supervisor) cleanupOrphanedSSH(ctx context.Context) {
+	sessionName := s.cfg.SessionName
+	if sessionName == "" {
+		sessionName = "colab_router_engine"
+	}
+	pids := findOrphanedColabSSHPIDs("/proc", os.Getpid(), sessionName)
+	if len(pids) == 0 {
+		return
+	}
+	for _, pid := range pids {
+		s.logger.Printf("[tunnel] killing orphaned colab SSH process pid=%d for session %s", pid, sessionName)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	if s.restartCooldown > 0 {
+		s.logger.Printf("[tunnel] waiting %s after cleaning %d orphaned SSH process(es)", s.restartCooldown, len(pids))
+		select {
+		case <-ctx.Done():
+		case <-time.After(s.restartCooldown):
+		}
+	}
+}
+
+func findOrphanedColabSSHPIDs(procRoot string, selfPID int, sessionName string) []int {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil
+	}
+	var killed []int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		ppid, ok := readProcPPID(filepath.Join(procRoot, entry.Name(), "stat"))
+		if !ok {
+			continue
+		}
+		// Only clean up orphaned processes whose parent died (reparented to PID 1 or missing parent).
+		isOrphan := ppid == 1
+		if !isOrphan && ppid > 1 {
+			if _, statErr := os.Stat(filepath.Join(procRoot, strconv.Itoa(ppid))); os.IsNotExist(statErr) {
+				isOrphan = true
+			}
+		}
+		if !isOrphan {
+			continue
+		}
+
+		rawCmd, err := os.ReadFile(filepath.Join(procRoot, entry.Name(), "cmdline"))
+		if err != nil || len(rawCmd) == 0 {
+			continue
+		}
+		cmdline := strings.ReplaceAll(string(rawCmd), "\x00", " ")
+		if isOrphanedColabSSHCmd(cmdline, sessionName) {
+			killed = append(killed, pid)
+		}
+	}
+	return killed
+}
+
+func readProcPPID(statPath string) (int, bool) {
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, false
+	}
+	s := string(raw)
+	closeParen := strings.LastIndexByte(s, ')')
+	if closeParen < 0 || closeParen+2 >= len(s) {
+		return 0, false
+	}
+	fields := strings.Fields(s[closeParen+2:])
+	// fields[0] is state, fields[1] is ppid
+	if len(fields) < 2 {
+		return 0, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, false
+	}
+	return ppid, true
+}
+
+func isOrphanedColabSSHCmd(cmdline, sessionName string) bool {
+	if !strings.Contains(cmdline, sessionName) {
+		return false
+	}
+	if strings.Contains(cmdline, "colab") && strings.Contains(cmdline, "ssh") && strings.Contains(cmdline, "--proxy-mode") {
+		return true
+	}
+	if strings.Contains(cmdline, "root@colab-runtime") && strings.Contains(cmdline, "--proxy-mode") {
+		return true
+	}
+	return false
 }
