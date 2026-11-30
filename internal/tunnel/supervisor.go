@@ -46,6 +46,7 @@ type Supervisor struct {
 	mu             sync.Mutex
 	activeAccount  string
 	activeSession  string
+	activeEndpoint string
 	proc           TunnelProcess
 	procCancel     context.CancelFunc
 	consecFailures int
@@ -73,6 +74,17 @@ func NewSupervisor(cfg *config.Config, store *state.Store, colabCli *colab.Clien
 	s.sessionAliveFn = s.defaultCheckSessionAlive
 	s.portFreeFn = s.defaultEnsurePortFree
 	return s
+}
+
+// SetStarterForTest overrides the SSH starter (for integration tests).
+func (s *Supervisor) SetStarterForTest(fn Starter) {
+	s.starter = fn
+	s.restartCooldown = 0
+}
+
+// SetPortFreeHookForTest overrides the local port cleanup hook (for integration tests).
+func (s *Supervisor) SetPortFreeHookForTest(fn func(ctx context.Context, port int) error) {
+	s.portFreeFn = fn
 }
 
 // TriggerRestart requests an immediate tunnel restart (e.g. after session change).
@@ -155,11 +167,14 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 		}
 		s.activeAccount = ""
 		s.activeSession = ""
+		s.activeEndpoint = ""
 		s.consecFailures = 0
 		return
 	}
 
-	changed := s.activeSession != st.SessionName || s.activeAccount != st.CurrentAccountName
+	changed := s.activeSession != st.SessionName ||
+		s.activeAccount != st.CurrentAccountName ||
+		(st.SessionEndpoint != "" && s.activeEndpoint != st.SessionEndpoint)
 	if !changed && !forceRestart && s.proc != nil {
 		return
 	}
@@ -263,6 +278,7 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 	s.procCancel = cancel
 	s.activeAccount = targetAcc.Name
 	s.activeSession = st.SessionName
+	s.activeEndpoint = st.SessionEndpoint
 	s.consecFailures = 0
 
 	_ = s.store.Update(func(cur *state.State) {
@@ -435,6 +451,12 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	if err != nil {
 		return nil, err
 	}
+	st := s.store.Snapshot()
+	if st.SessionEndpoint != "" {
+		if _, mapErr := s.colabCli.EnsureAndVerifySessionMapping(sessionName, st.SessionEndpoint); mapErr != nil {
+			return nil, fmt.Errorf("verify sessions.json before ssh: %w", mapErr)
+		}
+	}
 	args := BuildSSHArgs(s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, s.cfg.SSHKeyPath, s.colabCli.ProxyCommand(sessionName))
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Env = env
@@ -442,8 +464,8 @@ func (s *Supervisor) defaultStartSSH(ctx context.Context, acc vault.Account, ses
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	s.logger.Printf("[tunnel] started SSH tunnel pid=%d 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
-		cmd.Process.Pid, s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
+	s.logger.Printf("[tunnel] started SSH tunnel pid=%d endpoint=%s 127.0.0.1:%d -> 127.0.0.1:%d for %s (%s)",
+		cmd.Process.Pid, st.SessionEndpoint, s.cfg.TunnelLocalPort, s.cfg.RemoteGatewayPort, acc.Name, sessionName)
 	return newOSTunnelProc(cmd, s.logger), nil
 }
 

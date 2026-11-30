@@ -477,6 +477,9 @@ func (o *Orchestrator) provisionWithFallback(ctx context.Context, accounts []vau
 
 		// Stage 2: Installing model.
 		o.logger.Printf("[orchestrator] Stage 2 Installing model: T4 session %s ready on %s", sess.Name, acc.Name)
+		if sess.Endpoint != "" {
+			o.backend.SetActiveSessionLock(sess.Name, sess.Endpoint)
+		}
 		_ = o.store.Update(func(s *state.State) {
 			s.CurrentAccountIndex = acc.Index
 			s.CurrentAccountName = acc.Name

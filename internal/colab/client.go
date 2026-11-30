@@ -68,8 +68,10 @@ type Client struct {
 	sshKeyPath    string
 	modelContext  int
 	runner         Runner
+	cliMu          sync.Mutex
 	deployMu       sync.Mutex
 	sessionsMu     sync.Mutex
+	configDir      string
 	lockedSession  string
 	lockedEndpoint string
 }
@@ -105,6 +107,25 @@ func (c *Client) SetModelContext(ctxLen int) {
 	}
 }
 
+// SetConfigDir overrides ~/.config/colab-cli (used in tests).
+func (c *Client) SetConfigDir(dir string) {
+	c.configDir = dir
+}
+
+func (c *Client) colabConfigDir() (string, error) {
+	if c.configDir != "" {
+		return c.configDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.Getenv("HOME")
+	}
+	if home == "" {
+		return "", errors.New("cannot determine HOME for colab-cli config")
+	}
+	return filepath.Join(home, ".config", "colab-cli"), nil
+}
+
 // NewClientWithRunner creates a Client with a custom command runner (for tests).
 func NewClientWithRunner(bin, keyringPython string, runner Runner) *Client {
 	c := NewClient(bin, keyringPython)
@@ -131,15 +152,10 @@ func (c *Client) DeployToken(ctx context.Context, acc vault.Account) error {
 		return nil
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.Getenv("HOME")
+	configDir, err := c.colabConfigDir()
+	if err != nil {
+		return err
 	}
-	if home == "" {
-		return errors.New("cannot determine real HOME directory")
-	}
-
-	configDir := filepath.Join(home, ".config", "colab-cli")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return fmt.Errorf("create colab-cli config dir %q: %w", configDir, err)
 	}
@@ -303,6 +319,9 @@ func (c *Client) findOrDefaultSession(ctx context.Context, env []string, session
 
 // ListSessions returns active Colab sessions for the account.
 func (c *Client) ListSessions(ctx context.Context, acc vault.Account) ([]SessionInfo, error) {
+	c.cliMu.Lock()
+	defer c.cliMu.Unlock()
+
 	env, err := c.AccountEnv(acc)
 	if err != nil {
 		return nil, err
@@ -327,6 +346,10 @@ func (c *Client) listSessionsWithEnv(ctx context.Context, env []string) ([]Sessi
 
 // ReleaseSession stops a Colab session for the given account.
 func (c *Client) ReleaseSession(ctx context.Context, acc vault.Account, sessionName string) error {
+	c.cliMu.Lock()
+	defer c.cliMu.Unlock()
+	defer c.enforceLockedSessionMapping()
+
 	env, err := c.AccountEnv(acc)
 	if err != nil {
 		return err
@@ -348,6 +371,8 @@ func IsGPUSession(s SessionInfo) bool {
 // StopEndpoint unassigns a Colab runtime by its endpoint ID (e.g. gpu-t4-s-...),
 // falling back to --session if --endpoint is not supported by the CLI version.
 func (c *Client) StopEndpoint(ctx context.Context, acc vault.Account, endpoint string) error {
+	c.cliMu.Lock()
+	defer c.cliMu.Unlock()
 	defer c.enforceLockedSessionMapping()
 	if endpoint == "" {
 		return errors.New("empty endpoint ID")
@@ -715,16 +740,13 @@ func (c *Client) EnsureAndVerifySessionMapping(sessionName, endpoint string) (re
 	if sessionName == "" || endpoint == "" {
 		return false, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.Getenv("HOME")
-	}
-	if home == "" {
-		return false, errors.New("cannot determine HOME for sessions.json")
+	configDir, err := c.colabConfigDir()
+	if err != nil {
+		return false, err
 	}
 	c.sessionsMu.Lock()
 	defer c.sessionsMu.Unlock()
-	return ensureSessionMappingInDir(filepath.Join(home, ".config", "colab-cli"), sessionName, endpoint)
+	return ensureSessionMappingInDir(configDir, sessionName, endpoint)
 }
 
 func readMappedEndpoint(val any) string {
