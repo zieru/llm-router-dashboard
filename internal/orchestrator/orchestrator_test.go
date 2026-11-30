@@ -241,6 +241,7 @@ func TestOrchestrator_VerifyAdoptedSession(t *testing.T) {
 		},
 	}
 	orch := New(cfg, store, backend, &fakeTunnel{}, nil)
+	orch.verifyRetryDelay = 0
 	orch.verifyAdoptedSession(context.Background())
 
 	st := store.Snapshot()
@@ -248,18 +249,29 @@ func TestOrchestrator_VerifyAdoptedSession(t *testing.T) {
 		t.Fatalf("expected dead session to reset to Stage 1, got %+v", st)
 	}
 
-	// When colab sessions returns the live session, state must be preserved.
+	// When colab sessions returns "[?]" for an active T4 session, it must be adopted and endpoint backfilled.
 	_ = store.Update(func(s *state.State) {
 		s.SessionName = "colab_router_engine"
+		s.SessionEndpoint = ""
 		s.Stage = state.StageOnline
 		s.Status = "online"
 	})
 	backend.sessionsFn = func(_ vault.Account) ([]colab.SessionInfo, error) {
-		return []colab.SessionInfo{{Name: "colab_router_engine"}}, nil
+		return []colab.SessionInfo{{Name: "?", Endpoint: "gpu-t4-s-usw4a1-abc", Hardware: "T4", Variant: "GPU"}}, nil
 	}
 	orch.verifyAdoptedSession(context.Background())
-	if store.Snapshot().Stage != state.StageOnline || store.Snapshot().SessionName != "colab_router_engine" {
-		t.Fatalf("expected live session to be adopted, got %+v", store.Snapshot())
+	st = store.Snapshot()
+	if st.Stage != state.StageOnline || st.SessionName != "colab_router_engine" || st.SessionEndpoint != "gpu-t4-s-usw4a1-abc" {
+		t.Fatalf("expected [?] T4 session to be adopted with endpoint backfilled, got %+v", st)
+	}
+
+	// When SessionEndpoint matches, session is kept alive regardless of name.
+	backend.sessionsFn = func(_ vault.Account) ([]colab.SessionInfo, error) {
+		return []colab.SessionInfo{{Name: "?", Endpoint: "gpu-t4-s-usw4a1-abc", Hardware: "T4", Variant: "GPU"}}, nil
+	}
+	orch.verifyAdoptedSession(context.Background())
+	if store.Snapshot().Stage != state.StageOnline || store.Snapshot().SessionEndpoint != "gpu-t4-s-usw4a1-abc" {
+		t.Fatalf("expected endpoint-matched session to remain online, got %+v", store.Snapshot())
 	}
 }
 

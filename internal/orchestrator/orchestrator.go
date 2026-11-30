@@ -41,8 +41,9 @@ type Orchestrator struct {
 	httpCli *http.Client
 	nowFn   func() time.Time
 
-	triggerCh chan struct{}
-	shiftCh   chan shiftRequest
+	triggerCh        chan struct{}
+	shiftCh          chan shiftRequest
+	verifyRetryDelay time.Duration
 
 	preProvMu     sync.Mutex
 	preProvActive bool
@@ -67,15 +68,16 @@ func New(cfg *config.Config, store *state.Store, backend ColabBackend, tunnel Tu
 		logger = log.Default()
 	}
 	return &Orchestrator{
-		cfg:       cfg,
-		store:     store,
-		backend:   backend,
-		tunnel:    tunnel,
-		logger:    logger,
-		httpCli:   &http.Client{Timeout: 5 * time.Second},
-		nowFn:     time.Now,
-		triggerCh: make(chan struct{}, 1),
-		shiftCh:   make(chan shiftRequest, 4),
+		cfg:              cfg,
+		store:            store,
+		backend:          backend,
+		tunnel:           tunnel,
+		logger:           logger,
+		httpCli:          &http.Client{Timeout: 5 * time.Second},
+		nowFn:            time.Now,
+		triggerCh:        make(chan struct{}, 1),
+		shiftCh:          make(chan shiftRequest, 4),
+		verifyRetryDelay: 5 * time.Second,
 	}
 }
 
@@ -373,11 +375,9 @@ func (o *Orchestrator) handleManualShift(ctx context.Context, accountIndex int) 
 	if oldAcc, ok := findAccountByName(accounts, st.CurrentAccountName); ok && st.SessionName != "" {
 		if st.Stage == state.StageLoadingVRAMTunnel || st.Stage == state.StageOnline {
 			if sessions, listErr := o.backend.ListSessions(ctx, oldAcc); listErr == nil {
-				for _, sess := range sessions {
-					if sess.Name == st.SessionName {
-						o.logger.Printf("[orchestrator] manual shift rejected: session %s (%s) is alive at stage %d", st.SessionName, oldAcc.Name, st.Stage)
-						return fmt.Errorf("%w: sesi %s (%s) sedang aktif di stage %d; tidak di-release", ErrSessionHealthy, st.SessionName, oldAcc.Name, st.Stage)
-					}
+				if _, alive := colab.MatchLiveSession(sessions, st.SessionName, st.SessionEndpoint); alive {
+					o.logger.Printf("[orchestrator] manual shift rejected: session %s (%s) is alive at stage %d", st.SessionName, oldAcc.Name, st.Stage)
+					return fmt.Errorf("%w: sesi %s (%s) sedang aktif di stage %d; tidak di-release", ErrSessionHealthy, st.SessionName, oldAcc.Name, st.Stage)
 				}
 			}
 		}
@@ -392,6 +392,7 @@ func (o *Orchestrator) handleManualShift(ctx context.Context, accountIndex int) 
 			f.NextRetryAt = time.Time{}
 		}
 		s.SessionName = ""
+		s.SessionEndpoint = ""
 		s.Stage = state.StageWaitingForGPU
 		s.Status = "waiting_for_gpu"
 		s.StageDetail = fmt.Sprintf("Manual shift to %s requested", chosen.Name)
@@ -437,6 +438,7 @@ func (o *Orchestrator) provisionWithFallback(ctx context.Context, accounts []vau
 			s.CurrentAccountIndex = acc.Index
 			s.CurrentAccountName = acc.Name
 			s.SessionName = sess.Name
+			s.SessionEndpoint = sess.Endpoint
 			s.Hardware = sess.Hardware
 			s.Shape = sess.Shape
 			s.Variant = sess.Variant
@@ -526,8 +528,10 @@ func (o *Orchestrator) checkLocalGateway(ctx context.Context) bool {
 }
 
 // verifyAdoptedSession checks that a session loaded from state.json is still
-// alive in Colab before the tunnel tries to connect to it. If it is gone,
-// state is cleared to Stage 1 (Waiting for GPU) so a new session is provisioned.
+// alive in Colab before the tunnel tries to connect to it. It matches by saved
+// endpoint ID first, then by session name, then any active T4/GPU session (e.g.
+// "[?]" when local CLI name mapping was lost), retrying once after a short delay
+// before concluding the session is dead.
 func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 	st := o.store.Snapshot()
 	if st.SessionName == "" || st.CurrentAccountName == "" || st.Stage < state.StageInstallingModel {
@@ -544,15 +548,28 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 		return
 	}
 
-	sessions, err := o.backend.ListSessions(ctx, acc)
-	if err != nil {
-		o.logger.Printf("[orchestrator] could not verify adopted session %s (%s): %v", st.SessionName, acc.Name, err)
-		return
-	}
-	for _, s := range sessions {
-		if s.Name == st.SessionName {
-			o.logger.Printf("[orchestrator] verified live adopted session %s on %s", st.SessionName, acc.Name)
+	for attempt := 0; attempt < 2; attempt++ {
+		sessions, listErr := o.backend.ListSessions(ctx, acc)
+		if listErr != nil {
+			o.logger.Printf("[orchestrator] could not verify adopted session %s (%s): %v", st.SessionName, acc.Name, listErr)
 			return
+		}
+		if matched, alive := colab.MatchLiveSession(sessions, st.SessionName, st.SessionEndpoint); alive {
+			o.logger.Printf("[orchestrator] verified live adopted session %s (endpoint=%s) on %s", matched.Name, matched.Endpoint, acc.Name)
+			if st.SessionEndpoint == "" && matched.Endpoint != "" {
+				_ = o.store.Update(func(s *state.State) {
+					s.SessionEndpoint = matched.Endpoint
+				})
+			}
+			return
+		}
+		if attempt == 0 && o.verifyRetryDelay > 0 {
+			o.logger.Printf("[orchestrator] session %s on %s not seen on first check; retrying in %s", st.SessionName, acc.Name, o.verifyRetryDelay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(o.verifyRetryDelay):
+			}
 		}
 	}
 
@@ -563,6 +580,7 @@ func (o *Orchestrator) verifyAdoptedSession(ctx context.Context) {
 func (o *Orchestrator) clearDeadSession(reason string) {
 	_ = o.store.Update(func(s *state.State) {
 		s.SessionName = ""
+		s.SessionEndpoint = ""
 		s.Stage = state.StageWaitingForGPU
 		s.Status = "waiting_for_gpu"
 		s.StageDetail = reason

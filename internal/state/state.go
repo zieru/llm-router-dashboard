@@ -65,6 +65,7 @@ type State struct {
 	CurrentAccountIndex int                        `json:"current_account_index"`
 	CurrentAccountName  string                     `json:"current_account_name"`
 	SessionName         string                     `json:"session_name"`
+	SessionEndpoint     string                     `json:"session_endpoint,omitempty"`
 	Hardware            string                     `json:"hardware,omitempty"`
 	Shape               string                     `json:"shape,omitempty"`
 	Variant             string                     `json:"variant,omitempty"`

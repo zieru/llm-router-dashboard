@@ -213,7 +213,7 @@ func TestSupervisor_ClearsDeadSessionBeforeTunnel(t *testing.T) {
 
 	sup := NewSupervisor(cfg, store, colab.NewClient("colab", ""), nil)
 	sup.restartCooldown = 0
-	sup.sessionAliveFn = func(_ context.Context, _ vault.Account, _ string) (bool, bool) {
+	sup.sessionAliveFn = func(_ context.Context, _ vault.Account, _, _ string) (bool, bool) {
 		return false, true // checked=true, alive=false
 	}
 	var starts atomic.Int32

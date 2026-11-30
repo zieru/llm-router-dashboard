@@ -239,14 +239,33 @@ func (c *Client) tryAdoptSession(ctx context.Context, env []string, sessionName 
 	if err != nil {
 		return SessionInfo{}, false
 	}
-	for _, s := range sessions {
-		if s.Name == sessionName {
-			return s, true
+	return MatchLiveSession(sessions, sessionName, "")
+}
+
+// MatchLiveSession finds a live Colab session matching by endpoint ID first,
+// then by exact session name, and finally falling back to any active T4/GPU
+// session (including unnamed or "[?]" sessions whose local name mapping was lost).
+func MatchLiveSession(sessions []SessionInfo, sessionName, sessionEndpoint string) (SessionInfo, bool) {
+	if sessionEndpoint != "" {
+		for _, s := range sessions {
+			if s.Endpoint == sessionEndpoint {
+				if s.Name == "" || s.Name == "?" {
+					s.Name = sessionName
+				}
+				return s, true
+			}
+		}
+	}
+	if sessionName != "" {
+		for _, s := range sessions {
+			if s.Name == sessionName {
+				return s, true
+			}
 		}
 	}
 	for _, s := range sessions {
 		if strings.Contains(strings.ToUpper(s.Hardware), "T4") || strings.EqualFold(s.Variant, "GPU") {
-			if s.Name == "" {
+			if s.Name == "" || s.Name == "?" {
 				s.Name = sessionName
 			}
 			return s, true

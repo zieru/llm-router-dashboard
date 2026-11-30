@@ -37,7 +37,7 @@ type Supervisor struct {
 	logger          *log.Logger
 	httpClient      *http.Client
 	starter         Starter
-	sessionAliveFn  func(ctx context.Context, acc vault.Account, sessionName string) (alive bool, checked bool)
+	sessionAliveFn  func(ctx context.Context, acc vault.Account, sessionName, sessionEndpoint string) (alive bool, checked bool)
 	restartCooldown time.Duration
 
 	mu             sync.Mutex
@@ -169,13 +169,14 @@ func (s *Supervisor) reconcile(ctx context.Context, forceRestart bool) {
 	}
 
 	if s.sessionAliveFn != nil {
-		if alive, checked := s.sessionAliveFn(ctx, targetAcc, st.SessionName); checked && !alive {
+		if alive, checked := s.sessionAliveFn(ctx, targetAcc, st.SessionName, st.SessionEndpoint); checked && !alive {
 			s.logger.Printf("[tunnel] session %s on %s is no longer alive; clearing state to waiting_for_gpu", st.SessionName, targetAcc.Name)
 			s.activeAccount = ""
 			s.activeSession = ""
 			s.consecFailures = 0
 			_ = s.store.Update(func(cur *state.State) {
 				cur.SessionName = ""
+				cur.SessionEndpoint = ""
 				cur.Stage = state.StageWaitingForGPU
 				cur.Status = "waiting_for_gpu"
 				cur.StageDetail = fmt.Sprintf("Previous session %s on %s ended/preempted; waiting for GPU", st.SessionName, targetAcc.Name)
@@ -467,7 +468,7 @@ func isOrphanedColabSSHCmd(cmdline, sessionName string) bool {
 	return false
 }
 
-func (s *Supervisor) defaultCheckSessionAlive(ctx context.Context, acc vault.Account, sessionName string) (bool, bool) {
+func (s *Supervisor) defaultCheckSessionAlive(ctx context.Context, acc vault.Account, sessionName, sessionEndpoint string) (bool, bool) {
 	if s.colabCli == nil {
 		return false, false
 	}
@@ -476,10 +477,6 @@ func (s *Supervisor) defaultCheckSessionAlive(ctx context.Context, acc vault.Acc
 		s.logger.Printf("[tunnel] colab sessions check failed for %s: %v", acc.Name, err)
 		return false, false
 	}
-	for _, sess := range sessions {
-		if sess.Name == sessionName {
-			return true, true
-		}
-	}
-	return false, true
+	_, alive := colab.MatchLiveSession(sessions, sessionName, sessionEndpoint)
+	return alive, true
 }
