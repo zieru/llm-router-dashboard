@@ -56,7 +56,7 @@ func Load(envPath string) (*Config, error) {
 		RemoteGatewayPort:     getEnvInt("REMOTE_GATEWAY_PORT", 8000),
 		ControlAPIAddr:        getEnv("CONTROL_API_ADDR", "127.0.0.1:18081"),
 		DashboardAddr:         getEnv("DASHBOARD_ADDR", "127.0.0.1:18080"),
-		PublicEndpointURL:     strings.TrimRight(getEnv("PUBLIC_ENDPOINT_URL", "https://llm.tsel.my.id/v1"), "/"),
+		PublicEndpointURL:     strings.TrimRight(getEnv("PUBLIC_ENDPOINT_URL", "http://127.0.0.1:18000/v1"), "/"),
 		APIKey:                getEnv("GDQ_API_KEY", ""),
 		ModelName:             getEnv("MODEL_NAME", "qwen3-vl-8b-uncensored"),
 		ProbeInterval:         time.Duration(getEnvInt("TUNNEL_PROBE_INTERVAL_SEC", 60)) * time.Second,

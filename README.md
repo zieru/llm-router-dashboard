@@ -16,7 +16,7 @@ A simple, robust Go implementation of a multi-account Google Colab Tesla T4 LLM 
 - Go 1.24+
 - `google-colab-cli` (`colab` on `PATH`)
 - OpenSSH (`ssh`, `scp`)
-- `nginx` (for public HTTPS/Bearer auth exposure at `llm.tsel.my.id/v1`)
+- `nginx` (for public HTTPS/Bearer auth exposure at `llm.example.com/v1`)
 
 ## Setup
 
@@ -90,7 +90,7 @@ To update the VPS binary from the `latest` GitHub Release (verifying `router.sha
 
 ### Nginx
 
-See [deploy/nginx.conf](deploy/nginx.conf) for exposing `llm.tsel.my.id/v1` and proxying the dashboard. `nginx` only proxies requests to `127.0.0.1:18000` without checking tokens; Bearer authentication is handled by the gateway (and Control API) using `GDQ_API_KEY` configured in `.env`.
+See [deploy/nginx.conf](deploy/nginx.conf) for exposing `llm.example.com/v1` and proxying the dashboard. `nginx` only proxies requests to `127.0.0.1:18000` without checking tokens; Bearer authentication is handled by the gateway (and Control API) using `GDQ_API_KEY` configured in `.env`.
 
 ## Manual Controls & Control API (`127.0.0.1:18081`)
 
