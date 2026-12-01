@@ -413,9 +413,9 @@
           <button class="secondary" id="refreshModelsBtn" onclick="refreshModels()">Refresh Models</button>
         </div>
       </div>
-      <div class="model-bar" style="position:relative;">
+      <div class="model-bar">
         <input type="hidden" id="modelSelect" value="" />
-        <div style="position:relative;flex:1;min-width:240px;">
+        <div style="flex:1;min-width:240px;">
           <input
             id="modelSearch"
             type="text"
@@ -426,10 +426,11 @@
             oninput="onModelSearchInput()"
             onkeydown="onModelSearchKeydown(event)"
           />
-          <div id="modelDropdown" style="display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);max-height:280px;overflow-y:auto;background:var(--card);border:1px solid #374151;border-radius:8px;z-index:50;box-shadow:0 12px 28px rgba(0,0,0,0.45);"></div>
         </div>
         <button id="switchModelBtn" onclick="switchModel()">Switch Model</button>
       </div>
+      <div id="modelDropdown" style="display:none;max-height:200px;overflow-y:auto;background:var(--card);border:1px solid #374151;border-radius:8px;margin-bottom:8px;"></div>
+      <div id="selectedModelInfo" style="display:none;font-size:0.8rem;color:var(--accent);margin-bottom:6px;"></div>
       <div id="modelList" style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
       <div id="modelMeta" style="font-size:0.8rem;color:var(--muted);"></div>
       <div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">
@@ -630,7 +631,7 @@
         if (favOnly && !favouriteModelSet.has(m.id)) return false;
         if (tokens.length === 0) return true;
         const aliasHit = (m.id === currentActiveModelID && currentModelAlias) ? currentModelAlias : "";
-        const hay = `${m.id} ${m.name} ${m.repo} ${m.quant} ${m.est_vram_gb}gb ${aliasHit}`.toLowerCase();
+        const hay = `${m.id} ${m.name} ${m.repo} ${m.quant} ${m.est_vram_gb}gb ${aliasHit} ${formatModelLabel(m)}`.toLowerCase();
         return tokens.every(t => hay.includes(t));
       });
       filtered.sort((a, b) => {
@@ -654,21 +655,13 @@
 
     function selectModel(m, closeDropdown = true) {
       const hidden = document.getElementById("modelSelect");
-      const search = document.getElementById("modelSearch");
       if (hidden) hidden.value = m.id;
-      if (search && closeDropdown) search.value = formatModelLabel(m);
       if (closeDropdown) closeModelDropdown();
       renderModelViews();
     }
 
     function openModelDropdown() {
       dropdownOpen = true;
-      const search = document.getElementById("modelSearch");
-      const hidden = document.getElementById("modelSelect");
-      const selected = catalogModels.find(m => m.id === hidden?.value);
-      if (search && selected && search.value === formatModelLabel(selected)) {
-        search.select();
-      }
       renderModelDropdown();
     }
 
@@ -844,6 +837,16 @@
         hidden.value = items[0].id;
       }
       const selectedID = hidden?.value || "";
+      const selInfo = document.getElementById("selectedModelInfo");
+      const selObj = catalogModels.find(m => m.id === selectedID);
+      if (selInfo) {
+        if (selObj) {
+          selInfo.textContent = `Dipilih: ${formatModelLabel(selObj)}`;
+          selInfo.style.display = "block";
+        } else {
+          selInfo.style.display = "none";
+        }
+      }
 
       listEl.innerHTML = "";
       if (items.length === 0) {
@@ -855,7 +858,15 @@
         items.forEach((m) => {
           const row = document.createElement("div");
           const isActive = m.id === currentActiveModelID;
-          row.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:0.83rem;${isActive ? "background:rgba(34,197,94,0.08);" : ""}`;
+          const isSelected = m.id === selectedID;
+          const rowBg = isSelected
+            ? "background:rgba(56,189,248,0.12);"
+            : (isActive ? "background:rgba(34,197,94,0.08);" : "");
+          row.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:0.83rem;cursor:pointer;${rowBg}`;
+          row.onclick = (e) => {
+            if (e.target.closest("a, button, input")) return;
+            selectModel(m, true);
+          };
 
           const left = document.createElement("div");
           left.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
